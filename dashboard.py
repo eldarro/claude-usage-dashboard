@@ -2,8 +2,10 @@
 """Claude usage dashboard. Run `python dashboard.py` and it opens in your browser."""
 import argparse
 import json
+import os
 import sys
 import threading
+import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -80,6 +82,20 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows this option would let a second copy share the port unnoticed.
+    allow_reuse_address = os.name != "nt"
+
+
+def already_running(url):
+    try:
+        with urllib.request.urlopen(url, timeout=3) as r:
+            return b"<title>Claude usage</title>" in r.read()
+    except OSError:
+        return False
+
+
 def main():
     p = argparse.ArgumentParser(description="Dashboard of Claude usage on this computer.")
     p.add_argument("--port", type=int, default=8377)
@@ -93,13 +109,17 @@ def main():
     if not folders:
         print("No Claude session logs found on this computer. Looked in ~/.claude/projects.\n"
               "If yours are elsewhere, add: --logs FOLDER")
-    try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    except OSError:
-        sys.exit(f"Port {args.port} is in use. The dashboard may already be open at "
-                 f"http://localhost:{args.port}. To use another port, add: --port {args.port + 1}")
-    current_data()
     url = f"http://localhost:{args.port}"
+    try:
+        server = Server(("127.0.0.1", args.port), Handler)
+    except OSError:
+        if not already_running(url):
+            sys.exit(f"Port {args.port} is used by another program. Try: --port {args.port + 1}")
+        print(f"The dashboard is already running: {url}")
+        if not args.no_browser:
+            webbrowser.open(url)
+        return
+    current_data()
     print(f"Dashboard: {url}\nPress Ctrl+C to stop.")
     if not args.no_browser:
         webbrowser.open(url)
