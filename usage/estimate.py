@@ -297,7 +297,7 @@ def estimate(db, folders, authors=(), extra_logs=(), now=None, progress=print):
     roots = find_repos(folders)
     progress(f"Reading the history of {len(roots)} repositories...")
     everyone = read_commits(roots)
-    authors = list(authors) or my_identities()
+    authors = list(dict.fromkeys([*my_identities(), *authors]))
     yours = mine(everyone, authors)
     lines = written_lines(yours)
     start = first_use(yours)

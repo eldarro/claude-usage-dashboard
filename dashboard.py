@@ -164,8 +164,8 @@ def main():
                    help="estimate usage whose logs were deleted, from the git repositories in these folders "
                         "(default: your home folder), then exit")
     p.add_argument("--author", action="append", default=[], metavar="NAME_OR_EMAIL",
-                   help="with --estimate-from-git: commits by this name or email are yours "
-                        "(default: git's user.name and user.email; can be repeated)")
+                   help="with --estimate-from-git: also count commits by this name or email as yours, "
+                        "besides git's user.name and user.email (can be repeated)")
     args = p.parse_args()
     extra_folders.extend(args.logs)
     if args.estimate_from_git is not None:

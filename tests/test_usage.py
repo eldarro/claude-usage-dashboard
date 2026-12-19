@@ -1,13 +1,16 @@
 """Run with: python -m unittest discover tests"""
+import contextlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from usage import estimate as from_git, report, scan
@@ -228,6 +231,17 @@ class Estimates(unittest.TestCase):
             {"hash": "b", "time": 2, "files": [("copy/a.py", 100), ("small.py", 10), ("x/small.py", 10)]},
         ]
         self.assertEqual(from_git.written_lines(commits), {"a": (100, 20, {".py": 100}), "b": (20, 0, {".py": 20})})
+
+    def test_extra_authors_add_to_the_usual_ones(self):
+        with mock.patch.object(from_git, "my_identities", return_value=["Me", "me@home"]), \
+                mock.patch.object(from_git, "find_repos", return_value=[]), \
+                mock.patch.object(from_git, "logged_work", return_value=([], [])), \
+                mock.patch.object(from_git, "calibrate", return_value={"tokens_per_line": 1, "usd_per_token": 1, "low": 1, "high": 1}), \
+                mock.patch.object(from_git, "data_dir", return_value=Path("no such folder")), \
+                contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE messages (ts, cwd)")
+            result = from_git.estimate(db, [], ["me@work", "Me"], progress=lambda *_: None)
+        self.assertEqual(result["authors"], ["Me", "me@home", "me@work"])
 
     def test_only_real_commits_link_a_session(self):
         for command in ('git add . && git commit -qm x', 'git -C "C:/a b/repo" commit -m x', "git -c user.name=me commit"):
