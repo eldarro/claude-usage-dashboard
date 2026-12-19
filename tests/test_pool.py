@@ -263,13 +263,16 @@ class TwoComputers(unittest.TestCase):
         data = pool.build(b)
         self.assertEqual((output(data), data["pool"]["problem"]), (510, None))
         self.assertEqual(sorted(c["name"] for c in data["computers"]), ["Lab PC", "Laptop"])
-        pool.save_settings({"types": {"/srv/optics": "hardware"}, "weekly_value": 900})
+        pool.save_settings({"types": {"/srv/optics": "hardware"}, "plan_price": 100, "reading": {"percent": 20, "fable": 30, "resets_at": NOW + 5000}})
         self.assertIsNone(pool.go_online())
         a = self.at("a")  # has not seen the other upload yet, and has new results of its own
         self.add(a, "m3", 1000)
         data = pool.build(a)
         self.assertEqual((output(data), data["pool"]["problem"]), (1510, None))
-        self.assertEqual((data["projects"][0]["type"], data["settings"]["weekly_value"]), ("hardware", 900))
+        self.assertEqual((data["projects"][0]["type"], data["settings"]["plan_price"]), ("hardware", 100))
+        pool.save_settings({"reading": {"percent": 25, "resets_at": NOW + 5000}})  # a later reading on this computer
+        week, = pool.build(a, online=False)["limits"]
+        self.assertEqual((week["percent"], week["fable"]), (25, 30))  # not 45: it is one limit for the whole account
         with self.assertRaises(ValueError):
             pool.save_settings({"types": {"/srv/unknown": "hardware"}})
         with self.assertRaises(ValueError):

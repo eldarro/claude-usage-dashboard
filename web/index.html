@@ -65,10 +65,13 @@
       <div id="by-type"></div>
     </section>
     <section class="card">
-      <h2>Unused plan capacity, by week</h2>
-      <p id="capacity-note" class="muted"></p>
-      <div id="capacity" class="chart"></div>
-      <details><summary>Show as a table</summary><div id="capacity-table" class="scroll"></div></details>
+      <h2>Weekly limit used</h2>
+      <p class="muted">Claude’s own figures for your whole account. Filters don’t change them.</p>
+      <div id="limit-now"></div>
+      <div id="limit-history">
+        <div id="limit-charts"></div>
+        <details><summary>Show as a table</summary><div id="limit-table" class="scroll"></div></details>
+      </div>
     </section>
   </div>
 
@@ -111,11 +114,11 @@
 <dialog id="settings" aria-labelledby="settings-title">
   <form id="settings-form" method="dialog">
     <h2 id="settings-title">Plan settings</h2>
-    <p class="muted">Claude shows the weekly limit only as a percentage. Copy the figures for “Weekly, all models” from the usage page in Claude’s settings. Each new reading improves the estimate.</p>
-    <label>Weekly limit used so far (%) <input name="percent" type="number" min="0" max="100" step="1"></label>
+    <p class="muted">Copy these from the usage page in Claude’s settings. They cover your whole account, so you only need to enter them on one computer.</p>
+    <label>Weekly, all models: used so far (%) <input name="percent" type="number" min="0" max="100" step="1"></label>
+    <label>Weekly, Fable: used so far (%) <input name="fable" type="number" min="0" max="100" step="1" placeholder="Optional"></label>
     <label>Resets at <input name="resets" type="datetime-local"></label>
     <hr>
-    <label>Value of a full week in USD, if you’d rather set it yourself <input name="weekly_value" type="number" min="0" step="any" placeholder="Estimated"></label>
     <label>What you pay per month in USD <input name="plan_price" type="number" min="0" step="any" placeholder="Optional"></label>
     <p id="settings-error" class="error" role="alert"></p>
     <div class="actions">

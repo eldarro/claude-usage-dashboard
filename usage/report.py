@@ -6,8 +6,8 @@ import re
 import time
 from collections import Counter, defaultdict
 
-from .capacity import WEEK, estimate
 from .classify import TYPES, guess
+from .limits import WEEK, weeks
 from .pricing import CHECKED, cost
 from .scan import data_dir, parent, strip_worktree
 
@@ -22,8 +22,8 @@ _TEMPORARY = re.compile(r"(^|[\\/])(tmp|temp|scratchpad)([\\/]|$)|^(/private)?/v
 
 DEFAULT_SETTINGS = {
     "types": {},           # project path -> type chosen by the user
-    "readings": {},        # week end (epoch seconds) -> [percent used, time of reading]
-    "weekly_value": None,  # user's own figure for a full week, in USD
+    "readings": {},        # week end (epoch seconds) -> [percent of the weekly limit used, time of reading]
+    "fable": {},           # the same for the part of the limit that Fable models can use
     "plan_price": None,    # subscription price per month, in USD
 }
 
@@ -51,15 +51,15 @@ def apply_changes(current, changes):
                 raise ValueError("Unknown type of work")
             current["types"] = {k: v for k, v in {**current["types"], **value}.items() if v}
         elif key == "reading":
-            if not isinstance(value, dict):
+            if not isinstance(value, dict) or value.get("percent") is None:
                 raise ValueError("The reading needs a percentage and a reset time")
-            percent = _number("Percent used", value.get("percent"), 100)
-            resets = int(_number("Reset time", value.get("resets_at")))
-            now = int(time.time())
+            now, resets = int(time.time()), int(_number("Reset time", value.get("resets_at")))
             if not now < resets <= now + WEEK:
                 raise ValueError("The reset time must be within the next 7 days")
-            current["readings"] = {**current["readings"], str(resets): [percent, now]}
-        elif key in ("weekly_value", "plan_price"):
+            for name, setting in (("percent", "readings"), ("fable", "fable")):
+                if value.get(name) is not None:
+                    current[setting] = {**current[setting], str(resets): [_number("Percent used", value[name], 100), now]}
+        elif key == "plan_price":
             current[key] = None if value is None else _number("Amount", value)
         else:
             raise ValueError(f"Unknown setting: {key}")
@@ -205,15 +205,13 @@ def build(db, settings=None, estimates=None):
         out_projects.append({"path": path, "name": name, "guess": guessed, "type": chosen.get(path.lower(), guessed)})
 
     now = int(time.time())
-    everything = [(k[0] * 3600, v[4], sum(v[:4])) for k, v in rows.items()]
     return {
         "computer": platform.node().split(".")[0],
         "generated": now,
         "prices_checked": CHECKED,
         "types": TYPES,
         "settings": {k: v for k, v in settings.items() if k != "types"},
-        "capacity": estimate(everything, {int(k): tuple(v) for k, v in settings["readings"].items()},
-                             settings["weekly_value"], now),
+        "limits": weeks(settings["readings"], settings["fable"], now),
         "projects": out_projects,
         "models": list(models),
         "sessions": [titles.get(s, ("Untitled session", ""))[0] for s in ids],

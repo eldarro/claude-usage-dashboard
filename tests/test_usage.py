@@ -11,8 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from usage import estimate as from_git, report, scan
-from usage.capacity import WEEK, estimate
 from usage.classify import guess
+from usage.limits import WEEK, weeks
 from usage.pricing import cost, normalise
 
 NOW = int(time.time())
@@ -122,7 +122,8 @@ class Logs(unittest.TestCase):
         report.save_settings({"types": {"/home/me/proj": "firmware"}})
         self.assertEqual(report.build(self.db)["projects"][0]["type"], "firmware")
         for bad in ({"types": {"x": "nope"}}, {"plan_price": -1}, {"plan_price": "5"}, {"other": 1},
-                    {"reading": {"percent": 150, "resets_at": NOW + 60}}, {"reading": {"percent": 10, "resets_at": NOW - 60}}):
+                    {"reading": {"percent": 150, "resets_at": NOW + 60}}, {"reading": {"percent": 10, "resets_at": NOW - 60}},
+                    {"reading": {"percent": 10, "fable": 101, "resets_at": NOW + 60}}, {"reading": {"fable": 5, "resets_at": NOW + 60}}):
             with self.assertRaises(ValueError, msg=bad):
                 report.save_settings(bad)
 
@@ -138,8 +139,6 @@ class Logs(unittest.TestCase):
         self.assertEqual((data["projects"][project]["path"], tokens, usd, lines, docs), ("/home/me/old", 5000, 2.5, 100, 10))
         self.assertEqual(data["projects"][project]["guess"], "firmware")  # from the estimated file types
         self.assertTrue(data["estimate"]["measured"])
-        # Plan capacity is about logged use only
-        self.assertAlmostEqual(sum(w["usd"] for w in data["capacity"]["weeks"]), sum(r[8] for r in data["usage"]), places=4)
         path.write_text("not json", encoding="utf-8")
         data = report.build(self.db)
         self.assertEqual((data["estimated"], data["estimate"]), ([], None))
@@ -256,24 +255,23 @@ class Money(unittest.TestCase):
             self.assertEqual(normalise(name), expected)
 
 
-class Capacity(unittest.TestCase):
+class Limits(unittest.TestCase):
     end = 1_800_000_000
 
-    def test_busiest_week_sets_the_value(self):
-        usage = [(self.end - 2 * WEEK, 100, 1000), (self.end - WEEK + 5, 30, 300)]
-        c = estimate(usage, {self.end: (10, self.end - 10)}, None, self.end - 1)
-        self.assertEqual((c["weekly_value"], c["basis"]), (300, "reading"))  # $30 was 10%, so a week is $300
-        c = estimate(usage, {}, 100, self.end - 1)
-        self.assertEqual(c["basis"], "yours")
-        self.assertEqual(estimate(usage, {self.end: (60, self.end - 10)}, None, self.end - 1)["basis"], "peak")
+    def test_weeks_run_from_the_first_reading_to_now(self):
+        found = weeks({str(self.end - 3 * WEEK): [80, 5], str(self.end): [14, 50]}, {str(self.end): [15, 60]}, self.end - 9)
+        self.assertEqual([(w["percent"], w["fable"], w["read_at"]) for w in found], [(80, None, 5), (None, None, None), (None, None, None), (14, 15, 60)])
+        self.assertTrue(all(w["end"] - w["start"] == WEEK for w in found))
 
-    def test_reading_covers_use_on_other_computers(self):
-        usage = [(self.end - 2 * WEEK, 100, 1000), (self.end - WEEK + 5, 1, 10)]
-        last = estimate(usage, {self.end: (80, self.end - 10)}, None, self.end - 1)["weeks"][-1]
-        self.assertAlmostEqual(last["unused"], 20, places=1)
+    def test_current_week_without_a_reading(self):
+        found = weeks({str(self.end): [14, 50]}, {}, self.end + 1)
+        self.assertEqual([(w["end"], w["percent"]) for w in found], [(self.end, 14), (self.end + WEEK, None)])
+        self.assertEqual(weeks({}, {}, self.end), [])
 
-    def test_no_usage(self):
-        self.assertIsNone(estimate([], {}, None, self.end))
+    def test_readings_of_one_week_are_never_added_up(self):
+        # Two computers can note a slightly different reset time for the same week. The newest reading counts.
+        found = weeks({str(self.end): [20, 50], str(self.end - 60): [40, 70]}, {}, self.end - 100)
+        self.assertEqual([w["percent"] for w in found], [40])
 
 
 if __name__ == "__main__":

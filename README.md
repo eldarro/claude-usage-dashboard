@@ -1,6 +1,6 @@
 # Claude usage dashboard
 
-See what Claude has done on one or all of your computers: cost at API prices, tokens, lines of code, type of work and unused plan capacity. View it by week, month, year or all time, for every project or just one.
+See what Claude has done on one or all of your computers: cost at API prices, tokens, lines of code, type of work and how much of your weekly limit you used. View it by week, month, year or all time, for every project or just one.
 
 It reads the session logs that Claude Code and the Claude desktop app already keep. Nothing leaves your computer unless you choose to [combine several computers](#combine-your-computers) through a private repository of your own.
 
@@ -63,12 +63,9 @@ A computer uploads when you open or refresh its dashboard. To keep one up to dat
 
 **Type of work** is a guess for each project, based on its name, session titles, file types and the libraries used. Change it in the Projects table if it's wrong.
 
-**Unused plan capacity** is an estimate. Anthropic shows the weekly limit only as a percentage, never in tokens or dollars. The dashboard takes your busiest week as the value of a full week, because your plan allowed at least that much. Two things make it better:
+**Weekly limit** shows the percentages from Claude's own usage page, for all models and for Fable. Enter them in **Plan settings** with the reset time. Claude doesn't keep past weeks, so the history starts with your first reading, and a reading just before the weekly reset is the most useful one.
 
-- In **Plan settings**, enter the weekly percentage and reset time from Claude's usage page. If that implies a higher limit, the dashboard uses it.
-- If your plan changed, or you know a better figure, set the value of a full week yourself.
-
-The logs don't include Claude chat, cloud sessions or computers you haven't connected, but they all use the same weekly limit. Without a percentage reading for a week, its unused amount is probably too high.
+These figures cover your whole account, so you enter them on one computer only, and they are never added up over computers. They also aren't turned into dollars or tokens. Some models use up the limit faster than others, so a full week isn't worth one fixed amount.
 
 ## Why the total may differ from other tools
 
@@ -118,7 +115,7 @@ It reads every git repository in your home folder (or the folders you name) and 
 2. It applies that rate to your commits from before the logs, starting from your first Claude Code use. It counts commits with a "Co-Authored-By: Claude" line, and others in repositories where Claude was used.
 3. It leaves out copied folders (such as `_legacy` or `resources`), generated files over 3,000 lines, and data files.
 
-The page shows the result as hatched bars, marked as estimates, with a likely range. Use **Include estimates** to turn them off. Plan capacity, sessions and models count logged use only.
+The page shows the result as hatched bars, marked as estimates, with a likely range. Use **Include estimates** to turn them off. Sessions and models count logged use only, and the weekly limit isn't affected.
 
 Treat it as a rough figure. Work that never ended in a commit is only in the high end of the range. Code you wrote yourself in those repositories counts as Claude's. The estimate is kept in `estimates.json` in the data folder. Run the command again to update it. Time already covered by the dashboard's own records is never estimated.
 

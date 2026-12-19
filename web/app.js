@@ -92,13 +92,8 @@ const onComputer = r => !view.computer || data.computers[r.computer].id === view
 const ofProject = r => (!view.project || data.projects[r.project].path === view.project) && (!view.type || typeOf(r) === view.type);
 const matches = r => onComputer(r) && ofProject(r);
 
-/** Unused capacity in a period: each plan week's unused amount, spread evenly over that week. */
-function unusedIn(p) {
-  return sum(data.capacity ? data.capacity.weeks : [], w => {
-    const span = w.to - w.from;
-    return span > 0 ? w.unused * Math.max(0, Math.min(w.to, p.end) - Math.max(w.from, p.start)) / span : 0;
-  });
-}
+/** Plan weeks that reset in a period, plus the current one if the period includes today. */
+const planWeeks = p => data.limits.filter(w => w.end > p.start && (w.end <= p.end || (w.start < data.generated && data.generated < p.end)));
 
 // ------------------------------------------------------------------ tooltip and chart
 
@@ -120,10 +115,10 @@ function ticks(max) {
 }
 
 /** columns: [{label, full, parts: [{value, color}], tip: [[value, label, color]], faded}] */
-function columnChart(box, columns, { axis, height = 240, line, name }) {
+function columnChart(box, columns, { axis, height = 240, full, name }) {
   const width = box.clientWidth;
   if (!width) return;
-  const max = Math.max(...columns.map(c => sum(c.parts, p => p.value)), line ? line.value : 0);
+  const max = full || Math.max(...columns.map(c => sum(c.parts, p => p.value)));
   if (!(max > 0)) return box.replaceChildren(el("p", { class: "empty" }, "No usage in this period."));
   const scale = ticks(max), top = scale[scale.length - 1];
   const left = 12 + Math.max(...scale.map(t => axis(t).length)) * 7, bottom = 24, head = 22;
@@ -152,12 +147,6 @@ function columnChart(box, columns, { axis, height = 240, line, name }) {
     if (i % every === 0) svg.append(el("text", { x: left + slot * (i + .5), y: height - 6, "text-anchor": "middle" }, c.label));
     return g;
   });
-  if (line) {
-    svg.append(
-      el("line", { x1: left, x2: width, y1: yOf(line.value), y2: yOf(line.value), stroke: "var(--ink-2)", "stroke-width": 1.5, "stroke-dasharray": "6 4" }),
-      el("text", { class: "ref", x: width, y: yOf(line.value) - 6, "text-anchor": "end" }, line.label));
-  }
-
   let active = -1;
   const select = (i, x, y) => {
     if (groups[active]) groups[active].style.filter = "";
@@ -221,7 +210,7 @@ function drawTiles(p, usage, edits, allUsage, allEdits) {
   const days = new Set(logged(usage).map(r => new Date(r.hour * HOUR * 1000).toDateString())).size;
   const guessed = usage.filter(r => r.estimated), guessedCode = code(edits.filter(e => e.estimated));
   const estimated = (value, text) => guessed.length ? `~${value} ${text}` : null;
-  const cap = data.capacity, unused = unusedIn(p), price = data.settings.plan_price;
+  const price = data.settings.plan_price;
   const months = Math.max(0, Math.min(p.end, data.generated) - Math.max(p.start, firstShown())) / (365.25 / 12 * DAY);
   const tile = (label, value, ...notes) => el("div", { class: "tile" },
     el("div", { class: "muted" }, label), el("div", { class: "value" }, value), notes.filter(Boolean).map(n => el("small", {}, n)));
@@ -237,8 +226,7 @@ function drawTiles(p, usage, edits, allUsage, allEdits) {
       `${whole(lines("docs"))} more in documents`, compare(allEdits, rows => whole(code(rows)))),
     tile("Sessions", sessions(usage), `on ${plural(days, "active day")}`, guessed.length ? "Estimates have no sessions" : null,
       compare(allUsage, sessions)),
-    tile("Unused plan capacity", cap ? "~" + money(unused) : "–", cap && `about ${compact(unused * cap.tokens_per_usd)} tokens at your usual mix`,
-      data.computers.length > 1 ? "Estimate, all projects and computers" : "Estimate, all projects"));
+    limitTile(p, tile));
 }
 
 const MEASURES = {
@@ -296,26 +284,48 @@ function drawTypes(usage, edits) {
   $("by-type").replaceChildren(...(rows.length ? rows : [el("p", { class: "empty" }, "No usage in this period.")]));
 }
 
-function drawCapacity(p) {
-  const cap = data.capacity;
-  if (!cap) return $("capacity").replaceChildren(el("p", { class: "empty" }, "No usage yet."));
-  const value = money(cap.weekly_value), here = data.pool ? "your computers" : "this computer";
-  $("capacity-note").textContent = {
-    peak: `A full week is taken as ${value}, your busiest week on ${here}. The real limit may be higher.`,
-    reading: `A full week is worth about ${value}, based on a usage reading you entered.`,
-    yours: `A full week is set to ${value} in Plan settings.`,
-  }[cap.basis] + (data.pool ? " Claude chat, cloud sessions and computers you haven’t connected" : " Claude chat and other computers")
-    + " aren’t included, so less may really have been left.";
-  const last = cap.weeks.findLastIndex(w => w.start < p.end);
-  const shown = cap.weeks.slice(Math.max(0, last - 25), last + 1);
-  columnChart($("capacity"), shown.map(w => ({
-    label: day(w.start, { month: "short", day: "numeric" }), full: `Week from ${day(w.start)}`,
-    parts: [{ value: w.usd, color: "var(--software)" }], faded: w.end <= p.start,
-    tip: [[money(w.usd), `used on ${here}`, "var(--software)"], ["~" + money(w.unused), "unused"],
-      ...(w.percent != null ? [[w.percent + "%", "of the limit used, as Claude reported"]] : [])],
-  })), { axis: axisMoney, height: 200, name: "Plan use by week", line: { value: cap.weekly_value, label: `Full week: ${value}` } });
-  $("capacity-table").replaceChildren(table([["Week from"], ["Used here", 1], ["Unused", 1], ["Claude’s reading", 1]],
-    [...shown].reverse().map(w => [day(w.start), money(w.usd), "~" + money(w.unused), w.percent == null ? "–" : w.percent + "%"])));
+const clock = t => new Date(t * 1000).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+
+/** The weekly limit in the words of Claude's usage page: percent used. Finished weeks are averaged; the current one stands alone. */
+function limitTile(p, tile) {
+  const read = planWeeks(p).filter(w => w.percent != null), finished = read.filter(w => w.end <= data.generated);
+  const shown = finished.length ? finished : read;
+  if (!shown.length) return tile("Weekly limit used", "–", "No reading for this period", "Whole account, all computers");
+  const used = Math.round(sum(shown, w => w.percent) / shown.length), last = shown[shown.length - 1];
+  return tile("Weekly limit used", used + "%",
+    `${100 - used}% left` + (finished.length > 1 ? `, on average over ${finished.length} weeks`
+      : finished.length ? ` when the week ended ${day(last.end)}` : `, resets ${clock(last.end)}`),
+    shown.length === 1 && last.fable != null && `Fable: ${last.fable}% used`,
+    "Whole account, all computers");
+}
+
+const LIMITS = [["percent", "All models", "var(--software)"], ["fable", "Fable", "var(--research)"]];
+
+function drawLimits(p) {
+  const known = data.limits.filter(w => w.percent != null || w.fable != null), now = data.limits[data.limits.length - 1];
+  $("limit-now").replaceChildren(...(!now || now.read_at == null
+    ? [el("p", {}, "There is no reading for the current week yet. Add one in Plan settings.")]
+    : [...LIMITS.filter(([key]) => now[key] != null).map(([key, label, color]) => el("div", { class: "meter" },
+      el("span", {}, label),
+      el("span", { class: "meter-track", role: "meter", "aria-label": label, "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": now[key] },
+        el("span", { class: "fill", style: { width: now[key] + "%", background: color } })),
+      el("span", { class: "num" }, now[key] + "% used"))),
+    el("p", { class: "muted" }, `Read ${clock(now.read_at)}. Resets ${clock(now.end)}.`)]));
+  $("limit-history").hidden = !known.some(w => w.end <= data.generated);
+  if ($("limit-history").hidden) return;
+  const shown = data.limits.slice(-26);
+  $("limit-charts").replaceChildren(...LIMITS.filter(([key]) => shown.some(w => w[key] != null)).map(([key, label, color]) => {
+    const box = el("div", { class: "chart" });
+    requestAnimationFrame(() => columnChart(box, shown.map(w => ({
+      label: day(w.start, { month: "short", day: "numeric" }), full: `Week from ${day(w.start)}`, faded: w.end <= p.start || w.start >= p.end,
+      parts: [{ value: w[key] || 0, color }],
+      tip: w[key] == null ? [["–", "no reading"]] : [[w[key] + "%", "used", color], [100 - w[key] + "%", "left"], [clock(w.read_at), "last reading"]],
+    })), { axis: t => t + "%", height: 150, full: 100, name: `${label}, percent of the weekly limit used` }));
+    return el("div", {}, el("h3", {}, label), box);
+  }));
+  const cell = v => v == null ? "–" : v + "%";
+  $("limit-table").replaceChildren(table([["Week from"], ["All models used", 1], ["Fable used", 1], ["Last reading", 1]],
+    [...shown].reverse().map(w => [day(w.start), cell(w.percent), cell(w.fable), w.read_at ? clock(w.read_at) : "–"])));
 }
 
 function drawComputers(p, allUsage, allEdits) {
@@ -434,7 +444,7 @@ function draw() {
   drawTiles(p, usage, edits, allUsage, allEdits);
   drawTrend(p, usage, edits);
   drawTypes(usage, edits);
-  drawCapacity(p);
+  drawLimits(p);
   drawComputers(p, allUsage, allEdits);
   drawProjects(usage, edits);
   drawMatches();
@@ -524,13 +534,11 @@ $("refresh").addEventListener("click", refresh);
 
 const form = $("settings-form").elements;
 $("open-settings").addEventListener("click", () => {
-  const s = data.settings, latest = Object.entries(s.readings).sort((a, b) => b[0] - a[0])[0];
-  let resets = latest ? Number(latest[0]) : 0;
-  form.percent.value = resets > data.generated ? latest[1][0] : "";
-  while (resets && resets <= data.generated) resets += WEEK;
-  const local = resets && new Date((resets - new Date(resets * 1000).getTimezoneOffset() * 60) * 1000);
+  const s = data.settings, now = data.limits[data.limits.length - 1], current = now && now.end > data.generated;
+  form.percent.value = current ? now.percent ?? "" : "";
+  form.fable.value = current ? now.fable ?? "" : "";
+  const local = current && new Date((now.end - new Date(now.end * 1000).getTimezoneOffset() * 60) * 1000);
   form.resets.value = local ? local.toISOString().slice(0, 16) : "";
-  form.weekly_value.value = s.weekly_value ?? "";
   form.plan_price.value = s.plan_price ?? "";
   $("settings-error").textContent = "";
   $("settings").showModal();
@@ -539,10 +547,10 @@ $("cancel-settings").addEventListener("click", () => $("settings").close());
 $("settings-form").addEventListener("submit", async e => {
   e.preventDefault();
   const number = f => f.value === "" ? null : Number(f.value);
-  const changes = { weekly_value: number(form.weekly_value), plan_price: number(form.plan_price) };
+  const changes = { plan_price: number(form.plan_price) };
   if (form.percent.value !== "") {
     if (!form.resets.value) return $("settings-error").textContent = "Enter the reset time too.";
-    changes.reading = { percent: number(form.percent), resets_at: new Date(form.resets.value).getTime() / 1000 };
+    changes.reading = { percent: number(form.percent), fable: number(form.fable), resets_at: new Date(form.resets.value).getTime() / 1000 };
   }
   const problem = await save(changes);
   if (problem) $("settings-error").textContent = problem;

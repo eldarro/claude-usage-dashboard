@@ -172,10 +172,11 @@ def csv_line(row):
 
 def import_settings(mine, local, project):
     """Start from the choices made in this computer's own dashboard. Choices made here replace them."""
-    found = {f"readings/{end}": [value, value[1]] for end, value in local["readings"].items()}
+    found = {f"{name}/{end}": [value, value[1]] for name in ("readings", "fable") for end, value in local[name].items()}
     for path, kind in local["types"].items():
         found["types/" + identity(mine["id"], mine["projects"][project(path)])] = [kind, 1]
-    found.update({k: [local[k], 1] for k in ("weekly_value", "plan_price") if local[k] is not None})
+    if local["plan_price"] is not None:
+        found["plan_price"] = [local["plan_price"], 1]
     return newest([found, mine["settings"]])
 
 
@@ -358,11 +359,12 @@ def add_unlogged(db, computers, first_holder, place):
 
 def settings_for(choices, groups):
     """The merged choices in the same form as the settings of a single computer."""
-    settings = {"types": {}, "readings": {}, "weekly_value": None, "plan_price": None}
+    settings = {"types": {}, "readings": {}, "fable": {}, "plan_price": None}
     for key, (value, _) in choices.items():
-        if key.startswith("readings/"):
-            settings["readings"][key[9:]] = value
-        elif key in ("weekly_value", "plan_price"):
+        name, _, end = key.partition("/")
+        if name in ("readings", "fable"):
+            settings[name][end] = value
+        elif key == "plan_price":
             settings[key] = value
     for g in groups.values():
         kinds = [choices["types/" + i] for i in g["identities"] if "types/" + i in choices]

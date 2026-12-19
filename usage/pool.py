@@ -265,7 +265,7 @@ def save_settings(changes):
             entries.update({"types/" + i: [kind, now] for path, kind in value.items() for i in identities(path)})
         elif key == "reading":
             end = str(int(value["resets_at"]))
-            entries["readings/" + end] = [result["readings"][end], now]
+            entries.update({f"{name}/{end}": [result[name][end], now] for name in ("readings", "fable") if end in result[name]})
         else:
             entries[key] = [result[key], now]
     path = folder() / "computers" / this_computer()["id"] / "settings.json"

@@ -55,7 +55,6 @@ button:disabled { opacity: .4; cursor: default; }
 .chart { position: relative; margin-top: 8px; }
 .chart svg { display: block; width: 100%; }
 .chart text { fill: var(--ink-2); font-size: 11.5px; }
-.chart .ref { fill: var(--ink); }
 .empty { color: var(--ink-2); padding: 32px 0; text-align: center; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 8px; color: var(--ink-2); font-size: 13px; }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; }
@@ -74,6 +73,11 @@ summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 .type-row { display: grid; grid-template-columns: 160px 1fr 150px; gap: 10px; align-items: center; width: 100%; margin-top: 6px; border: 0; background: none; text-align: left; padding: 6px; }
 .type-row[aria-pressed=true] { background: var(--hover); }
 .track { display: flex; height: 16px; }
+.meter { display: grid; grid-template-columns: 150px 1fr 76px; gap: 10px; align-items: center; margin-top: 12px; }
+.meter-track { height: 16px; background: var(--grid); border-radius: 4px; overflow: hidden; }
+.meter .num { font-weight: 600; }
+#limit-charts > div { margin-top: 16px; }
+h3 { font-size: 13px; font-weight: 600; margin: 0; }
 .fill { display: block; height: 100%; border-radius: 0 4px 4px 0; min-width: 2px; }
 .fill:not(:last-child) { border-radius: 0; }
 .type-row .num { font-weight: 600; }
