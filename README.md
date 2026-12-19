@@ -57,6 +57,8 @@ A computer uploads when you open or refresh its dashboard. To keep one up to dat
 
 **Lines of code** counts lines Claude added to code files, including edits by helper agents and files written through the shell. Rewriting a line counts again. Scripts in temporary folders are included and also shown separately. Code run directly without saving a file is not counted, and neither are files that Claude's scripts generate.
 
+**Projects** are the folders you opened in Claude. Work in a subfolder counts toward its project. Claude also works in temporary folders, and that counts toward the project its session mostly worked in.
+
 **Type of work** is a guess for each project, based on its name, session titles, file types and the libraries used. Change it in the Projects table if it's wrong.
 
 **Unused plan capacity** is an estimate. Anthropic shows the weekly limit only as a percentage, never in tokens or dollars. The dashboard takes your busiest week as the value of a full week, because your plan allowed at least that much. Two things make it better:

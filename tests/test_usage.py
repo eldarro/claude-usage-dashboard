@@ -125,6 +125,28 @@ class Logs(unittest.TestCase):
                 report.save_settings(bad)
 
 
+    def test_temporary_folders_count_toward_the_session_project(self):
+        self.write([reply("m1", 5), reply("m2", 5),
+                    reply("m3", 7, cwd="/tmp/claude-1000/-home-me-proj/s1/scratchpad/fig1"),
+                    reply("m4", 7, cwd="/tmp/claude-1000/-home-me-proj/s1/scratchpad/fig1",
+                          content=[call("t1", "Write", file_path="/tmp/x/a.py", content="one")]), result("t1")])
+        only = [{**reply("m5", 9, cwd="/home/me/tmp/trial"), "sessionId": "s2"}]
+        self.write(only, "-home-me-tmp-trial/s2.jsonl")
+        scan.scan(self.db)
+        data = report.build(self.db)
+        output = {}
+        for row in data["usage"]:
+            path = data["projects"][row[1]]["path"]
+            output[path] = output.get(path, 0) + row[5]
+        self.assertEqual(output, {"/home/me/proj": 24, "/home/me/tmp/trial": 9})
+
+    def test_what_is_temporary(self):
+        for path in ("/tmp", "/tmp/a", "/private/tmp/claude-501/x", "/var/folders/ab/cd/T/x", "C:/tmp", r"C:\Users\me\AppData", "~/AppData", r"D:\x\scratchpad"):
+            self.assertTrue(report.is_temporary(path), path)
+        for path in ("/home/me/temperature", "~/Desktop/tmp-analysis", r"C:\Users\me\AppData\Roaming\tool", "Sessions without a folder"):
+            self.assertFalse(report.is_temporary(path), path)
+
+
 class Projects(unittest.TestCase):
     def test_subfolders_worktrees_and_containers(self):
         find = report.project_finder([r"C:\Users\me\Desktop", r"C:\Users\me\Desktop\optics", r"E:\My model"])

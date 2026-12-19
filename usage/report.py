@@ -16,6 +16,9 @@ _CONTAINERS = re.compile(
     r"^([A-Za-z]:|)$|^([A-Za-z]:)?[\\/](Users|home)([\\/][^\\/]+([\\/]OneDrive[^\\/]*)?"
     r"([\\/](Desktop|Documents|Downloads))?)?$", re.I)
 
+# Claude also works in folders like /tmp/claude-1000/.../scratchpad. On Windows they are below AppData.
+_TEMPORARY = re.compile(r"(^|[\\/])(tmp|temp|scratchpad)([\\/]|$)|^(/private)?/var/folders/|[\\/]AppData$", re.I)
+
 DEFAULT_SETTINGS = {
     "types": {},           # project path -> type chosen by the user
     "readings": {},        # week end (epoch seconds) -> [percent used, time of reading]
@@ -97,17 +100,34 @@ def project_finder(roots):
     return find
 
 
+def is_temporary(path):
+    return bool(_TEMPORARY.search(path))
+
+
+def session_projects(db, find):
+    """{session: the project it mostly worked in}, leaving out temporary folders."""
+    replies = defaultdict(Counter)
+    for session, cwd, n in db.execute("SELECT session, cwd, COUNT(*) FROM messages GROUP BY 1, 2 ORDER BY 1, 2"):
+        path = find(cwd)
+        if not is_temporary(path):
+            replies[session][path] += n
+    return {session: paths.most_common(1)[0][0] for session, paths in replies.items()}
+
+
 def build(db, settings=None):
     settings = settings or load_settings()
     find = project_finder([r for r, in db.execute("SELECT path FROM roots")])
+    main_project = session_projects(db, find)
     projects, sessions, models = {}, {}, {}
     spelled = {}  # Windows paths can differ only in case
 
     def index(table, key):
         return table.setdefault(key, len(table))
 
-    def project(cwd):
+    def project(session, cwd):
         path = find(cwd)
+        if is_temporary(path):  # part of the work on the session's project
+            path = main_project.get(session, path)
         return index(projects, spelled.setdefault(path.lower(), path))
 
     rows, unpriced = defaultdict(lambda: [0, 0, 0, 0, 0.0, 0]), Counter()
@@ -117,14 +137,14 @@ def build(db, settings=None):
         usd = cost(model, inp, out, read, w5, w1, searches, fast, us, long)
         if usd is None:
             unpriced[model] += inp + out + read + w5 + w1
-        row = rows[hour, project(cwd), index(models, model), index(sessions, session)]
+        row = rows[hour, project(session, cwd), index(models, model), index(sessions, session)]
         for i, v in enumerate((inp, out, read, w5 + w1, usd or 0.0, n)):
             row[i] += v
 
     edits, ext_lines, signals = defaultdict(lambda: [0, 0]), defaultdict(Counter), defaultdict(list)
     for ts, session, cwd, ext, kind, added, removed, scratch, found in db.execute(
             "SELECT ts, session, cwd, ext, kind, added, removed, scratch, signals FROM edits"):
-        p = project(cwd)
+        p = project(session, cwd)
         signals[p].append(found)
         if not scratch:
             ext_lines[p][ext] += added

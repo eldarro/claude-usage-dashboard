@@ -211,7 +211,7 @@ def match_projects(computers, choices):
     join(lambda n, p: chosen[n], False)
     join(lambda n, p: p["repository"], False)
     join(lambda n, p: p["path"].lower(), True)
-    join(lambda n, p: re.sub(r"[\W_]+", "-", p["path"].rsplit("/", 1)[-1].lower()), True)
+    join(lambda n, p: None if report.is_temporary(p["path"]) else re.sub(r"[\W_]+", "-", p["path"].rsplit("/", 1)[-1].lower()), True)
     return group
 
 
@@ -259,20 +259,21 @@ def merge(computers):
     in_session = [Counter(row[2] for row in c["replies"].values()) for c in computers]
     copies = Counter(key for c in computers for key in c["replies"])
     first_own = [min((r[1] for key, r in c["replies"].items() if copies[key] == 1), default=float("inf")) for c in computers]
-    started = {}
-    for c in computers:
+    started, foreign = {}, set()
+    for i, c in enumerate(computers):
         for row in c["replies"].values():
             started[row[2]] = min(row[1], started.get(row[2], row[1]))
+            if re.match(r"([a-z]:)?/(users|home)/", c["projects"][row[3]]["path"], re.I):
+                foreign.add((i, row[2]))
 
-    def first_holder(holders, session, project):
+    def first_holder(holders, session):
         """The computer a shared reply most likely belongs to. The logs don't say, so in order:
-        not one where the folder is in someone else's home; one that was already in use when the session
-        started; the one with less of the session, since a copy carries on after the original stopped."""
-        def rank(i):
-            c = computers[i]
-            foreign = bool(re.match(r"([a-z]:)?/(users|home)/", c["projects"][project(i)]["path"], re.I))
-            return (foreign, first_own[i] > started.get(session, 0), in_session[i][session], len(c["replies"]), c["id"])
-        return min(holders, key=rank)
+        not one where the session worked in someone else's home folder, as happens when it ran on another
+        computer over SSH; one that was already in use when the session started; the one with less of the
+        session, since a copy carries on after the original stopped."""
+        return min(holders, key=lambda i: (
+            (i, session) in foreign, first_own[i] > started.get(session, 0), in_session[i][session],
+            len(computers[i]["replies"]), computers[i]["id"]))
 
     db = scan.connect(":memory:")
     db.executemany("INSERT INTO roots VALUES(?)", [(g["path"],) for g in groups.values()])
@@ -291,7 +292,7 @@ def merge(computers):
             session = computers[found[0]][table][key][2]
             i = found[0]
             if len(found) > 1:
-                i = first_holder(found, session, lambda n: computers[n][table][key][3])
+                i = first_holder(found, session)
                 shared_sessions.add(session)
                 shared_replies += table == "replies"
             # The figures come from the most complete copy, the place from the computer it belongs to.
@@ -334,7 +335,7 @@ def add_unlogged(db, computers, first_holder, place):
                     keep_largest(logged, "replies", row)
         gap = [max(0, t - sum(r[n] for r in logged.values())) for n, t in enumerate(total[5:], 5)]
         if any(gap):
-            i = first_holder(found, session, lambda n: computers[n]["totals"][key][4])
+            i = first_holder(found, session)
             db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,0)",
                        (f"unlogged:{session}:{start}:{model}", total[2], f"{i}\t{session}",
                         place(i, computers[i]["totals"][key][4]), model, *gap))
@@ -375,5 +376,6 @@ def build(db, settings, computers, groups, shared):
     data["computer"] = f"{len(computers)} computer" + ("" if len(computers) == 1 else "s")
     data["computers"] = [{"id": c["id"], "name": c["name"], "updated": c["updated"]} for c in computers]
     data["shared"] = shared
-    data["matches"] = [{k: g[k] for k in ("path", "why", "members")} for g in groups.values()]
+    shown = {p["path"] for p in data["projects"]}  # temporary folders are not projects of their own
+    data["matches"] = [{k: g[k] for k in ("path", "why", "members")} for g in groups.values() if g["path"] in shown]
     return data

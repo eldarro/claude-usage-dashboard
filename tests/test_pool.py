@@ -64,6 +64,16 @@ class Sessions(unittest.TestCase):
         theirs = computer("theirs", {"p": ("C:/Users/me/x", "")}, [("m1", 800, "s", "p", 10)])
         self.assertEqual(output(combined(theirs, computer("mine", place, [("m1", 800, "s", "p", 10), ("m2", 700, "s", "p", 1)])), 0), 0)
 
+    def test_session_run_over_ssh_stays_on_the_computer_that_ran_it(self):
+        tmp = "/tmp/claude-1000/-home-me-daq/s/scratchpad/paper"
+        replies = [("m1", 800, "s", "p", 10), ("m2", 700, "s", "p", 10), ("m3", 600, "s", "t", 5)]
+        lab = computer("lab", {"p": ("~/daq", ""), "t": (tmp, "")}, replies)
+        laptop = computer("laptop", {"p": ("/home/me/daq", ""), "t": (tmp, ""), "x": ("~/paper", "")}, [("m0", 900, "r", "x", 1), *replies[:1], replies[2]])
+        data = combined(lab, laptop)
+        self.assertEqual((output(data, 0), output(data, 1)), (25, 1))
+        self.assertEqual(sorted(p["path"] for p in data["projects"]), ["~/daq", "~/paper"])
+        self.assertEqual(sorted(m["path"] for m in data["matches"]), ["~/daq", "~/paper"])
+
     def test_half_written_copy_uses_the_complete_one(self):
         a = computer("a", {"p": ("~/x", "")}, [("m1", 900, "s", "p", 3)])
         b = computer("b", {"p": ("~/x", "")}, [("m1", 900, "s", "p", 300)])
