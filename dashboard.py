@@ -10,7 +10,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from usage import pool, report, scan
+from usage import estimate, pool, report, scan
 
 WEB = Path(__file__).parent / "web"
 PAGES = {
@@ -23,6 +23,8 @@ extra_folders = []
 
 
 def progress(done, total):
+    if sys.stdout is None:  # no console, as when a scheduled --sync runs with pythonw
+        return
     if sys.stdout.isatty() or done == total:
         print(f"\rReading session logs: {done} of {total}", end="\n" if done == total else "", flush=True)
 
@@ -128,6 +130,27 @@ def already_running(url):
         return False
 
 
+def estimate_from_git(folders, authors):
+    db = scan.connect()
+    try:
+        scan.scan(db, extra_folders, progress)
+        result = estimate.estimate(db, folders, authors, extra_folders)
+    finally:
+        db.close()
+    estimate.save(result)
+    c, low, high = result["central"], result["low"], result["high"]
+    if not result["rows"]:
+        print("Found no commits of yours that the session logs don't already explain. Nothing to estimate.")
+        return
+    rate = result["rate"]
+    print(f"\nEstimated from {result['commits']} commits in {result['repositories']} repositories:\n"
+          f"  {c['lines']:,} lines of code, {c['tokens'] / 1e6:,.0f}M tokens, about ${c['usd']:,.0f} at API prices\n"
+          f"  likely range ${low['usd']:,.0f} to ${high['usd']:,.0f}\n"
+          f"  {rate['tokens_per_line']:,} tokens per committed line, "
+          + ("measured on your logged sessions" if rate["measured"] else "a typical figure: no logged session committed enough code to measure it")
+          + f"\nSaved in {scan.data_dir() / 'estimates.json'}. Start or refresh the dashboard to see it.")
+
+
 def main():
     p = argparse.ArgumentParser(description="Dashboard of Claude usage on your computers.")
     p.add_argument("--port", type=int, default=8377)
@@ -137,8 +160,16 @@ def main():
     p.add_argument("--sync", action="store_true", help="upload this computer's results and exit")
     p.add_argument("--logs", action="append", default=[], metavar="FOLDER",
                    help="also read session logs from this folder (can be repeated)")
+    p.add_argument("--estimate-from-git", nargs="*", metavar="FOLDER",
+                   help="estimate usage whose logs were deleted, from the git repositories in these folders "
+                        "(default: your home folder), then exit")
+    p.add_argument("--author", action="append", default=[], metavar="NAME_OR_EMAIL",
+                   help="with --estimate-from-git: commits by this name or email are yours "
+                        "(default: git's user.name and user.email; can be repeated)")
     args = p.parse_args()
     extra_folders.extend(args.logs)
+    if args.estimate_from_git is not None:
+        return estimate_from_git(args.estimate_from_git or [str(Path.home())], args.author)
 
     folders = scan.log_folders(extra_folders)
     if not folders:

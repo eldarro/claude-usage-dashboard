@@ -52,7 +52,8 @@ def load(folder):
     computer = {"name": folder.name, "updated": 0, "projects": {}, "sessions": {}, **read_json(folder / "computer.json", {})}
     if computer.get("format", FORMAT) > FORMAT:
         raise ValueError(f"{computer['name']} uses a newer version of this dashboard. Update this copy with git pull, then start it again.")
-    computer.update(id=folder.name, settings=read_json(folder / "settings.json", {}))
+    computer.update(id=folder.name, settings=read_json(folder / "settings.json", {}),
+                    estimates=read_json(folder / "estimates.json", None))
     for table, columns in COLUMNS.items():
         rows = computer[table] = {}
         numbers = [c not in TEXT for c in columns]
@@ -142,11 +143,23 @@ def export(db, folder, name, local_settings, home=None, now=None):
         if rank >= mine["sessions"].get(session, ["", 0])[1]:
             mine["sessions"][session] = [title, rank]
     changed |= write(folder / "settings.json", to_json(import_settings(mine, local_settings, project)))
+    changed |= export_estimates(folder, home)
 
     about = {"format": FORMAT, "name": name, "projects": mine["projects"], "sessions": mine["sessions"]}
     if changed or now - mine["updated"] > 86400 or any(mine.get(k) != v for k, v in about.items()):
         changed |= write(folder / "computer.json", to_json({**about, "updated": now}))
     return changed
+
+
+def export_estimates(folder, home):
+    """This computer's estimate from git history, if it has one, with the home folder written as ~."""
+    loaded = report.load_estimates()
+    if not loaded:
+        return False
+    rows, summary = loaded
+    keep = ("hash", "time", "tokens", "usd", "lines", "docs", "exts")
+    rows = [{**{k: r[k] for k in keep if k in r}, "project": short_path(r["project"], home)} for r in rows]
+    return write(folder / "estimates.json", to_json({"summary": summary, "rows": rows}))
 
 
 def csv_line(row):
@@ -358,9 +371,81 @@ def settings_for(choices, groups):
     return settings
 
 
+def _name(path):
+    """A folder's name as project matching compares it: capitals, spaces and hyphens don't count."""
+    return re.sub(r"[\W_]+", "-", path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower())
+
+
+def combine_estimates(db, computers, groups):
+    """Every computer's estimate from git history, filed under the combined projects.
+
+    Each commit counts once, even if several computers estimated it, and a commit is left out
+    when any computer logged work in the same project within 15 minutes of it: that work
+    is already counted. Returns (rows, summary) for report.build."""
+    by_member, by_path, by_name = {}, defaultdict(set), defaultdict(set)
+    for g in groups.values():
+        for computer_name, path in g["members"]:
+            by_member[computer_name, path.lower()] = g["path"]
+            by_path[path.lower()].add(g["path"])
+            by_name[_name(path)].add(g["path"])
+
+    def place(computer_name, path):
+        if (computer_name, path.lower()) in by_member:
+            return by_member[computer_name, path.lower()]
+        for found in (by_path.get(path.lower(), ()), by_name.get(_name(path), ())):
+            if len(found) == 1:
+                return next(iter(found))
+        return path
+
+    worked = defaultdict(set)
+    for minute, cwd in db.execute("SELECT DISTINCT ts / 60, cwd FROM messages"):
+        worked[minute].add((cwd or "").lower())
+
+    def logged(time, project):
+        p, name = project.lower(), _name(project)
+        return any(c == p or c.startswith(p + "/") or p.startswith(c + "/") or (c and _name(c) == name)
+                   for m in range(int(time) // 60 - 15, int(time) // 60 + 16) for c in worked.get(m, ()))
+
+    seen, rows, kept, parts = set(), [], Counter(), []
+    for i, c in enumerate(computers):
+        est = c.get("estimates")
+        if not isinstance(est, dict):
+            continue
+        parts.append((i, est.get("summary") or {}))
+        for r in est.get("rows") or ():
+            if not report.estimate_row_ok(r) or (r.get("hash") and r["hash"] in seen):
+                continue
+            seen.add(r.get("hash"))
+            project = place(c["name"], r["project"])
+            if logged(r["time"], project):
+                continue
+            rows.append({**r, "project": project, "computer": i})
+            kept[i] += r["usd"]
+    if not rows:
+        return [], None
+
+    def total(key):
+        """The range scales with the share of each computer's estimate that is kept."""
+        out = {"lines": 0, "tokens": 0, "usd": 0.0}
+        for i, s in parts:
+            full = (s.get("central") or {}).get("usd") or 0
+            for k in out:
+                out[k] += ((s.get(key) or {}).get(k) or 0) * (kept[i] / full if full else 0)
+        return {k: round(v, 2) if k == "usd" else round(v) for k, v in out.items()}
+
+    summary = {
+        "commits": len(rows), "first": min(r["time"] for r in rows), "last": max(r["time"] for r in rows),
+        "central": {"lines": sum(r["lines"] for r in rows), "tokens": sum(r["tokens"] for r in rows),
+                    "usd": round(sum(r["usd"] for r in rows), 2)},
+        "low": total("low"), "high": total("high"),
+        "measured": all(bool(s.get("measured")) for _, s in parts),
+    }
+    return rows, summary
+
+
 def build(db, settings, computers, groups, shared):
     """The usual report, plus the computer each row belongs to."""
-    data = report.build(db, settings)
+    data = report.build(db, settings, estimates=combine_estimates(db, computers, groups))
     sessions, titles, where = {}, [], []
     for entry in data["sessions"]:
         i, session, title = entry.split("\t", 2)

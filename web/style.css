@@ -3,6 +3,7 @@
   --page: #f9f9f9; --surface: #fff; --ink: #191919; --ink-2: #666; --grid: #e7e7e7; --axis: #c2c2c2;
   --border: rgba(11, 11, 11, .12); --hover: rgba(11, 11, 11, .05); --accent: #2370cd; --on-accent: #fff; --error: #b3261e;
   --software: #257de0; --analysis: #f47230; --hardware: #00b894; --firmware: #f2a600; --research: #ee7fac; --writing: #8f8f8f;
+  --estimate: #5e5e5e;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -10,6 +11,7 @@
     --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c; --grid: #303030; --axis: #474747;
     --border: rgba(255, 255, 255, .13); --hover: rgba(255, 255, 255, .07); --accent: #519ced; --on-accent: #0b0b0b; --error: #ff8a80;
     --software: #338ced; --analysis: #e76624; --hardware: #00a888; --firmware: #d28e05; --research: #e24d8b; --writing: #7d7d7d;
+    --estimate: #b5b5b5;
   }
 }
 * { box-sizing: border-box; }
@@ -57,6 +59,12 @@ button:disabled { opacity: .4; cursor: default; }
 .empty { color: var(--ink-2); padding: 32px 0; text-align: center; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 8px; color: var(--ink-2); font-size: 13px; }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; }
+/* Estimated usage: outlined stripes, so it never reads as a type of work */
+.hatch { background: repeating-linear-gradient(135deg, var(--estimate) 0 2px, transparent 2px 5px); box-shadow: inset 0 0 0 1px var(--estimate); }
+.note { font-size: 13px; max-width: 860px; }
+.toggle { display: inline-flex; gap: 6px; align-items: center; }
+.toggle input { margin: 0; accent-color: var(--accent); }
+.defs { position: absolute; width: 0; height: 0; overflow: hidden; }
 details { margin-top: 8px; }
 .inline { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; color: var(--ink-2); }
 .inline select { color: var(--ink); max-width: 260px; }
@@ -65,8 +73,9 @@ summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 
 .type-row { display: grid; grid-template-columns: 160px 1fr 150px; gap: 10px; align-items: center; width: 100%; margin-top: 6px; border: 0; background: none; text-align: left; padding: 6px; }
 .type-row[aria-pressed=true] { background: var(--hover); }
-.track { height: 16px; }
+.track { display: flex; height: 16px; }
 .fill { display: block; height: 100%; border-radius: 0 4px 4px 0; min-width: 2px; }
+.fill:not(:last-child) { border-radius: 0; }
 .type-row .num { font-weight: 600; }
 .type-row small { display: block; color: var(--ink-2); font-weight: 400; }
 

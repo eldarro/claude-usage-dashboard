@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const HOUR = 3600, DAY = 86400, WEEK = 7 * DAY;
 let data;
-const view = { unit: "all", offset: 0, computer: "", project: "", type: "", measure: "cost", sort: "cost", desc: true };
+const view = { unit: "all", offset: 0, computer: "", project: "", type: "", measure: "cost", sort: "cost", desc: true, estimates: true };
 try { Object.assign(view, JSON.parse(localStorage.getItem("view")), { offset: 0 }); } catch { /* first visit */ }
 
 // ------------------------------------------------------------------ helpers
@@ -52,9 +52,12 @@ function period(unit = view.unit, offset = view.offset) {
     return { start, end: at(y, m + offset + 1, 1), label: day(start, { month: "long", year: "numeric" }) };
   }
   if (unit === "year") return { start: at(y + offset, 0, 1), end: at(y + offset + 1, 0, 1), label: String(y + offset) };
-  const first = new Date(data.first * 1000);
-  return { start: at(first.getFullYear(), first.getMonth(), first.getDate()), end: at(y, m, now.getDate() + 1), label: `Since ${day(data.first)}` };
+  const first = new Date(firstShown() * 1000);
+  return { start: at(first.getFullYear(), first.getMonth(), first.getDate()), end: at(y, m, now.getDate() + 1), label: `Since ${day(firstShown())}` };
 }
+
+/** Start of the shown history: estimates can reach back before the first log. */
+const firstShown = () => view.estimates && data.estUsage.length ? Math.min(data.first, data.firstEstimated) : data.first;
 
 /** Split a period into the columns of the chart: days, weeks or months. */
 function bins(p) {
@@ -81,6 +84,8 @@ function bins(p) {
 }
 
 const isCode = e => e.kind === "code" || e.kind === "temporary";
+const logged = rows => rows.filter(r => !r.estimated);
+const ESTIMATE = { name: "Estimated from git history", color: "url(#estimate-hatch)", stroke: "var(--estimate)", swatch: "var(--estimate)" };
 const typeOf = r => data.projects[r.project].type;
 const inside = p => r => r.hour * HOUR >= p.start && r.hour * HOUR < p.end;
 const onComputer = r => !view.computer || data.computers[r.computer].id === view.computer;
@@ -139,7 +144,8 @@ function columnChart(box, columns, { axis, height = 240, line, name }) {
     parts.forEach((p, n) => {
       const full = plot * p.value / top, last = n === parts.length - 1;
       const h = Math.max(1, full - (last ? 0 : Math.min(2, full / 2))), r = last ? Math.min(4, h, bar / 2) : 0;
-      g.append(el("path", { fill: p.color, d: `M${x},${y} v${-(h - r)} q0,${-r} ${r},${-r} h${bar - 2 * r} q${r},0 ${r},${r} v${h - r} z` }));
+      g.append(el("path", { fill: p.color, stroke: p.stroke, "stroke-width": p.stroke && 1,
+        d: `M${x},${y} v${-(h - r)} q0,${-r} ${r},${-r} h${bar - 2 * r} q${r},0 ${r},${r} v${h - r} z` }));
       y -= full;
     });
     svg.append(g);
@@ -189,7 +195,9 @@ function drawFilters(p) {
   for (const b of $("measures").children) b.setAttribute("aria-pressed", b.dataset.measure === view.measure);
   $("period").textContent = p.label;
   $("earlier").hidden = $("later").hidden = view.unit === "all";
-  $("earlier").disabled = p.start <= data.first;
+  $("earlier").disabled = p.start <= firstShown();
+  $("estimates-toggle").hidden = !data.estUsage.length;
+  $("estimates").checked = view.estimates;
   $("later").disabled = view.offset >= 0;
   const names = [...data.projects].sort((a, b) => a.name.localeCompare(b.name));
   $("project").replaceChildren(el("option", { value: "" }, "All projects"), ...names.map(x =>
@@ -203,26 +211,32 @@ function drawFilters(p) {
   $("clear").hidden = !view.computer && !view.project && !view.type;
 }
 
-function drawTiles(p, usage, edits) {
+function drawTiles(p, usage, edits, allUsage, allEdits) {
   const before = view.unit === "all" ? null : period(view.unit, view.offset - 1);
-  const compare = before && before.end > data.first
+  const compare = before && before.end > firstShown()
     ? (rows, value) => `${value(rows.filter(r => matches(r) && inside(before)(r)))} the ${view.unit} before` : () => null;
   const code = rows => sum(rows.filter(isCode), e => e.added);
   const lines = kind => sum(edits, e => e.kind === kind ? e.added : 0);
-  const sessions = rows => whole(new Set(rows.map(r => r.session)).size);
-  const days = new Set(usage.map(r => new Date(r.hour * HOUR * 1000).toDateString())).size;
+  const sessions = rows => whole(new Set(logged(rows).map(r => r.session)).size);
+  const days = new Set(logged(usage).map(r => new Date(r.hour * HOUR * 1000).toDateString())).size;
+  const guessed = usage.filter(r => r.estimated), guessedCode = code(edits.filter(e => e.estimated));
+  const estimated = (value, text) => guessed.length ? `~${value} ${text}` : null;
   const cap = data.capacity, unused = unusedIn(p), price = data.settings.plan_price;
-  const months = Math.max(0, Math.min(p.end, data.generated) - Math.max(p.start, data.first)) / (365.25 / 12 * DAY);
+  const months = Math.max(0, Math.min(p.end, data.generated) - Math.max(p.start, firstShown())) / (365.25 / 12 * DAY);
   const tile = (label, value, ...notes) => el("div", { class: "tile" },
     el("div", { class: "muted" }, label), el("div", { class: "value" }, value), notes.filter(Boolean).map(n => el("small", {}, n)));
   $("tiles").replaceChildren(
-    tile("Cost at API prices", money(sum(usage, r => r.usd)), compare(data.usage, rows => money(sum(rows, r => r.usd))),
+    tile("Cost at API prices", money(sum(usage, r => r.usd)), estimated(money(sum(guessed, r => r.usd)), "of it estimated from git history"),
+      compare(allUsage, rows => money(sum(rows, r => r.usd))),
       price && !view.computer && !view.project && !view.type && `Your plan cost about ${money(price * months)} over this time`),
-    tile("Tokens", compact(sum(usage, r => r.tokens)), `${compact(sum(usage, r => r.output))} written by Claude`,
-      compare(data.usage, rows => compact(sum(rows, r => r.tokens)))),
-    tile("Lines of code written", whole(code(edits)), `${whole(lines("temporary"))} of them in temporary scripts`,
-      `${whole(lines("docs"))} more in documents`, compare(data.edits, rows => whole(code(rows)))),
-    tile("Sessions", sessions(usage), `on ${plural(days, "active day")}`, compare(data.usage, sessions)),
+    tile("Tokens", compact(sum(usage, r => r.tokens)), estimated(compact(sum(guessed, r => r.tokens)), "estimated"),
+      `${compact(sum(usage, r => r.output))} written by Claude${guessed.length ? " in logged sessions" : ""}`,
+      compare(allUsage, rows => compact(sum(rows, r => r.tokens)))),
+    tile("Lines of code written", whole(code(edits)), estimated(whole(guessedCode), "estimated from git commits"),
+      `${whole(lines("temporary"))} of them in temporary scripts`,
+      `${whole(lines("docs"))} more in documents`, compare(allEdits, rows => whole(code(rows)))),
+    tile("Sessions", sessions(usage), `on ${plural(days, "active day")}`, guessed.length ? "Estimates have no sessions" : null,
+      compare(allUsage, sessions)),
     tile("Unused plan capacity", cap ? "~" + money(unused) : "–", cap && `about ${compact(unused * cap.tokens_per_usd)} tokens at your usual mix`,
       data.computers.length > 1 ? "Estimate, all projects and computers" : "Estimate, all projects"));
 }
@@ -236,31 +250,49 @@ const MEASURES = {
 function drawTrend(p, usage, edits) {
   const { title, format, axis, pick } = MEASURES[view.measure];
   $("trend-title").textContent = title;
-  const rows = view.measure === "lines" ? edits.filter(isCode) : usage;
+  const all = view.measure === "lines" ? edits.filter(isCode) : usage, rows = logged(all);
+  const guessed = all.filter(r => r.estimated && pick(r) > 0);
   const used = Object.keys(data.types).filter(t => rows.some(r => typeOf(r) === t && pick(r) > 0));
   const columns = bins(p).map(b => {
     const by = groupSum(rows.filter(inside(b)), typeOf, pick);
     const parts = used.map(t => ({ value: by.get(t) || 0, color: `var(--${t})`, name: data.types[t] }));
+    if (guessed.length) parts.push({ ...ESTIMATE, value: sum(guessed.filter(inside(b)), pick) });
     const total = sum(parts, x => x.value);
-    const tip = parts.filter(x => x.value > 0).map(x => [format(x.value), x.name, x.color]);
+    const tip = parts.filter(x => x.value > 0).map(x => [format(x.value), x.name, x.swatch || x.color]);
     return { ...b, parts, total, tip: tip.length === 1 ? tip : [[format(total), "in total"], ...tip] };
   });
-  $("legend").replaceChildren(...used.map(t => el("span", {}, el("i", { class: "swatch", style: { background: `var(--${t})` } }), data.types[t])));
+  $("legend").replaceChildren(...used.map(t => el("span", {}, el("i", { class: "swatch", style: { background: `var(--${t})` } }), data.types[t])),
+    guessed.length ? el("span", {}, el("i", { class: "swatch hatch" }), ESTIMATE.name) : null);
+  $("estimate-note").hidden = !guessed.length;
+  const e = data.estimate;
+  if (guessed.length && e) {
+    $("estimate-note").textContent = `Hatched parts are estimates for time without session logs, made from ${plural(e.commits, "git commit")} ` +
+      `between ${day(e.first)} and ${day(e.last)} that no logged session explains. ` +
+      `In all, about ${money(e.central.usd)} and ${compact(e.central.tokens)} tokens; likely ${money(e.low.usd)} to ${money(e.high.usd)}. ` +
+      (e.measured ? "Tokens per line of code are measured on your logged sessions." : "Tokens per line of code are a typical figure, not measured here.");
+  }
   columnChart($("trend"), columns, { axis, name: title + " over time" });
-  $("trend-table").replaceChildren(table([["Period"], ...used.map(t => [data.types[t], 1]), ["Total", 1]],
+  $("trend-table").replaceChildren(table([["Period"], ...used.map(t => [data.types[t], 1]), ...(guessed.length ? [["Estimated", 1]] : []), ["Total", 1]],
     columns.filter(c => c.total > 0).map(c => [c.full, ...c.parts.map(x => format(x.value)), format(c.total)])));
 }
 
 function drawTypes(usage, edits) {
   const cost = groupSum(usage, typeOf, r => r.usd), lines = groupSum(edits.filter(isCode), typeOf, e => e.added);
-  const total = sum(usage, r => r.usd), max = Math.max(...cost.values(), 0);
-  const rows = [...cost].sort((a, b) => b[1] - a[1]).map(([t, v]) => el("button", {
-    type: "button", class: "type-row", "aria-pressed": view.type === t,
-    onclick: () => change({ type: view.type === t ? "" : t }),
-  },
-    el("span", {}, data.types[t]),
-    el("span", { class: "track" }, el("span", { class: "fill", style: { width: (max ? 100 * v / max : 0) + "%", background: `var(--${t})` } })),
-    el("span", { class: "num" }, money(v), el("small", {}, `${percent(total ? v / total : 0)}, ${plural(lines.get(t) || 0, "line")}`))));
+  const guessed = groupSum(usage.filter(r => r.estimated), typeOf, r => r.usd);
+  const total = sum(usage, r => r.usd), max = Math.max(...cost.values(), 0), width = v => (max ? 100 * v / max : 0) + "%";
+  const rows = [...cost].sort((a, b) => b[1] - a[1]).map(([t, v]) => {
+    const g = guessed.get(t) || 0;
+    return el("button", {
+      type: "button", class: "type-row", "aria-pressed": view.type === t,
+      onclick: () => change({ type: view.type === t ? "" : t }),
+    },
+      el("span", {}, data.types[t]),
+      el("span", { class: "track" },
+        v - g > 0 ? el("span", { class: "fill", style: { width: width(v - g), background: `var(--${t})` } }) : null,
+        g > 0 ? el("span", { class: "fill hatch", title: `~${money(g)} estimated`, style: { width: width(g) } }) : null),
+      el("span", { class: "num" }, money(v), el("small", {},
+        `${percent(total ? v / total : 0)}, ${plural(lines.get(t) || 0, "line")}${g > 0 ? `, ~${money(g)} estimated` : ""}`)));
+  });
   $("by-type").replaceChildren(...(rows.length ? rows : [el("p", { class: "empty" }, "No usage in this period.")]));
 }
 
@@ -286,11 +318,11 @@ function drawCapacity(p) {
     [...shown].reverse().map(w => [day(w.start), money(w.usd), "~" + money(w.unused), w.percent == null ? "–" : w.percent + "%"])));
 }
 
-function drawComputers(p) {
+function drawComputers(p, allUsage, allEdits) {
   $("computers-card").hidden = !data.pool;
   if (!data.pool) return;
   const keep = r => ofProject(r) && inside(p)(r);
-  const usage = data.usage.filter(keep), edits = data.edits.filter(e => keep(e) && isCode(e)), { sessions, replies } = data.shared;
+  const usage = allUsage.filter(keep), edits = allEdits.filter(e => keep(e) && isCode(e)), { sessions, replies } = data.shared;
   $("computers-note").textContent = data.computers.length < 2
     ? `Only this computer so far. On each other computer, start the dashboard, select “Combine computers” and enter ${data.pool.repository}.`
     : "Select a computer to see only that one." + (sessions ? ` ${plural(sessions, "session")} ${sessions === 1 ? "was" : "were"} found on more than one computer. ` +
@@ -298,12 +330,14 @@ function drawComputers(p) {
   $("computers").replaceChildren(table(
     [["Computer"], ["Cost", 1], ["Tokens", 1], ["Lines of code", 1], ["Sessions", 1], ["Last used", 1], ["Last upload", 1]],
     data.computers.map((c, i) => {
-      const mine = usage.filter(r => r.computer === i), last = Math.max(0, ...groupSum(mine, r => r.hour, () => 1).keys());
+      const mine = usage.filter(r => r.computer === i), seen = logged(mine), guessed = sum(mine, r => r.estimated ? r.usd : 0);
+      const last = Math.max(0, ...groupSum(seen, r => r.hour, () => 1).keys());
       return [el("td", { class: "title" },
         el("button", { type: "button", class: "link", "aria-pressed": view.computer === c.id, onclick: () => change({ computer: view.computer === c.id ? "" : c.id }) }, c.name),
         c.id === data.pool.this ? el("small", {}, "This computer") : null),
-      money(sum(mine, r => r.usd)), compact(sum(mine, r => r.tokens)), whole(sum(edits.filter(e => e.computer === i), e => e.added)),
-      whole(new Set(mine.map(r => r.session)).size), last ? day(last * HOUR) : "–", day(c.updated)];
+      el("td", { class: "num" }, money(sum(mine, r => r.usd)), guessed > 0 ? el("small", {}, `~${money(guessed)} estimated`) : null),
+      compact(sum(mine, r => r.tokens)), whole(sum(edits.filter(e => e.computer === i), e => e.added)),
+      whole(new Set(seen.map(r => r.session)).size), last ? day(last * HOUR) : "–", day(c.updated)];
     })));
 }
 
@@ -330,12 +364,13 @@ function drawMatches() {
 function drawProjects(usage, edits) {
   const rows = new Map();
   const row = i => {
-    if (!rows.has(i)) rows.set(i, { i, name: data.projects[i].name, type: data.types[data.projects[i].type], cost: 0, tokens: 0, lines: 0, ids: new Set(), last: 0 });
+    if (!rows.has(i)) rows.set(i, { i, name: data.projects[i].name, type: data.types[data.projects[i].type], cost: 0, guessed: 0, tokens: 0, lines: 0, ids: new Set(), last: 0 });
     return rows.get(i);
   };
   for (const r of usage) {
     const x = row(r.project);
-    x.cost += r.usd; x.tokens += r.tokens; x.ids.add(r.session); x.last = Math.max(x.last, r.hour * HOUR);
+    x.cost += r.usd; x.tokens += r.tokens; x.last = Math.max(x.last, r.hour * HOUR);
+    if (r.estimated) x.guessed += r.usd; else x.ids.add(r.session);
   }
   for (const e of edits) if (isCode(e)) row(e.project).lines += e.added;
   const key = view.sort, list = [...rows.values()].map(x => ({ ...x, sessions: x.ids.size }));
@@ -354,7 +389,8 @@ function drawProjects(usage, edits) {
           p.path === p.name ? null : el("small", {}, p.path)),
         el("td", {}, el("select", { "aria-label": `Type of work for ${p.name}`, onchange: e => save({ types: { [p.path]: e.target.value } }) },
           Object.entries(data.types).map(([k, v]) => el("option", { value: k, selected: k === p.type }, v)))),
-        ...[money(x.cost), compact(x.tokens), whole(x.lines), whole(x.sessions), x.last ? day(x.last) : "–"].map(v => el("td", { class: "num" }, v)));
+        el("td", { class: "num" }, money(x.cost), x.guessed > 0 ? el("small", {}, `~${money(x.guessed)} estimated`) : null),
+        ...[compact(x.tokens), whole(x.lines), whole(x.sessions), x.last ? day(x.last) : "–"].map(v => el("td", { class: "num" }, v)));
     }))));
 }
 
@@ -390,17 +426,20 @@ function draw() {
   if (view.computer && !data.computers.some(c => c.id === view.computer)) view.computer = "";
   hideTip();
   const p = period(), keep = r => matches(r) && inside(p)(r);
-  const usage = data.usage.filter(keep), edits = data.edits.filter(keep);
+  const withEstimates = view.estimates && data.estUsage.length > 0;
+  const allUsage = withEstimates ? data.usage.concat(data.estUsage) : data.usage;
+  const allEdits = withEstimates ? data.edits.concat(data.estEdits) : data.edits;
+  const usage = allUsage.filter(keep), edits = allEdits.filter(keep);
   drawFilters(p);
-  drawTiles(p, usage, edits);
+  drawTiles(p, usage, edits, allUsage, allEdits);
   drawTrend(p, usage, edits);
   drawTypes(usage, edits);
   drawCapacity(p);
-  drawComputers(p);
+  drawComputers(p, allUsage, allEdits);
   drawProjects(usage, edits);
   drawMatches();
-  drawModels(usage);
-  drawSessions(usage, edits);
+  drawModels(logged(usage));
+  drawSessions(logged(usage), logged(edits));
   const unpriced = Object.keys(data.unpriced), problem = data.pool && data.pool.problem;
   const notices = [
     problem && `Not in step with your other computers. ${problem}.`,
@@ -421,6 +460,15 @@ function unpack(raw) {
   raw.edits = raw.edits.map(([hour, project, session, kind, added, removed, computer = 0]) => ({ hour, project, session, kind, added, removed, computer }));
   raw.computers = raw.computers || [{ id: "", name: raw.computer }];
   raw.first = raw.usage.reduce((t, r) => Math.min(t, r.hour * HOUR), raw.generated);
+  // Estimates from git history join the same lists, marked so every section can tell them apart.
+  raw.estUsage = [];
+  raw.estEdits = [];
+  for (const [hour, project, tokens, usd, code, docs, computer = 0] of raw.estimated || []) {
+    raw.estUsage.push({ hour, project, computer, tokens, usd, input: 0, output: 0, read: 0, write: 0, estimated: true });
+    if (code) raw.estEdits.push({ hour, project, computer, kind: "code", added: code, removed: 0, estimated: true });
+    if (docs) raw.estEdits.push({ hour, project, computer, kind: "docs", added: docs, removed: 0, estimated: true });
+  }
+  raw.firstEstimated = raw.estUsage.reduce((t, r) => Math.min(t, r.hour * HOUR), raw.generated);
   return raw;
 }
 
@@ -471,6 +519,7 @@ $("combine").addEventListener("submit", e => {
   const { first, second } = e.target.elements;
   if (first.value !== second.value) save({ match: { combine: [first.value, second.value] } });
 });
+$("estimates").addEventListener("change", e => change({ estimates: e.target.checked, offset: 0 }));
 $("refresh").addEventListener("click", refresh);
 
 const form = $("settings-form").elements;

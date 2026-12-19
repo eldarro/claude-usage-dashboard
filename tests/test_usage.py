@@ -1,6 +1,8 @@
 """Run with: python -m unittest discover tests"""
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -8,7 +10,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from usage import report, scan
+from usage import estimate as from_git, report, scan
 from usage.capacity import WEEK, estimate
 from usage.classify import guess
 from usage.pricing import cost, normalise
@@ -124,6 +126,59 @@ class Logs(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 report.save_settings(bad)
 
+    def test_report_keeps_estimates_apart(self):
+        self.write([reply("m1", 1000)])
+        scan.scan(self.db)
+        rows = [{"time": NOW - 40 * 86400, "project": "/home/me/old", "tokens": 5000, "usd": 2.5, "lines": 100, "docs": 10,
+                 "exts": {".v": 100}}, {"time": "bad", "project": "/home/me/old"}]
+        path = scan.data_dir() / "estimates.json"
+        path.write_text(json.dumps({"rows": rows, "commits": 1, "rate": {"measured": True}}), encoding="utf-8")
+        data = report.build(self.db)
+        [[_, project, tokens, usd, lines, docs, _]] = data["estimated"]
+        self.assertEqual((data["projects"][project]["path"], tokens, usd, lines, docs), ("/home/me/old", 5000, 2.5, 100, 10))
+        self.assertEqual(data["projects"][project]["guess"], "firmware")  # from the estimated file types
+        self.assertTrue(data["estimate"]["measured"])
+        # Plan capacity is about logged use only
+        self.assertAlmostEqual(sum(w["usd"] for w in data["capacity"]["weeks"]), sum(r[8] for r in data["usage"]), places=4)
+        path.write_text("not json", encoding="utf-8")
+        data = report.build(self.db)
+        self.assertEqual((data["estimated"], data["estimate"]), ([], None))
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_estimate_from_git(self):
+        for name, stub in (("first_use", lambda commits: 0), ("claude_traces", lambda roots: set())):
+            self.addCleanup(setattr, from_git, name, getattr(from_git, name))
+            setattr(from_git, name, stub)
+        repo = self.dir / "work" / "proj"
+        repo.mkdir(parents=True)
+
+        def git(*args, when=None):
+            env = {**os.environ, **({"GIT_AUTHOR_DATE": f"@{when} +0000", "GIT_COMMITTER_DATE": f"@{when} +0000"} if when else {})}
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
+
+        def commit(name, lines, days_ago, message="Work", author="Me <me@example.com>"):
+            (repo / name).write_text("x\n" * lines, encoding="utf-8")
+            git("add", name)
+            git("commit", "-q", "-m", message, f"--author={author}", when=NOW - days_ago * 86400)
+
+        git("init", "-q")
+        git("config", "user.name", "Me")
+        git("config", "user.email", "me@example.com")
+        commit("tagged.py", 120, 90, "Work\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
+        commit("plain.py", 80, 80)                                    # same repository, so probably Claude too
+        commit("theirs.py", 70, 75, author="Other <other@example.com>")  # someone else's
+        commit("logged.py", 1200, 70)                                 # made in a session that is still logged
+        commit("recent.py", 60, 5)                                    # young enough that its log would still exist
+        self.write([reply("m1", 120_000, ago=70 * 86400 + 30, cwd=str(repo), content=[call("t1", "Bash", command="git commit -m Work")])])
+        scan.scan(self.db)
+
+        result = from_git.estimate(self.db, [self.dir / "work"], ["Me"], now=NOW, progress=lambda *_: None)
+        self.assertTrue(result["rate"]["measured"])
+        self.assertEqual(result["rate"]["tokens_per_line"], 100)  # 120,010 tokens for 1,200 lines
+        self.assertEqual([r["lines"] for r in result["rows"]], [120, 80])
+        self.assertEqual([result[k]["lines"] for k in ("low", "central", "high")], [120, 200, 200])
+        self.assertEqual(result["central"]["tokens"], 20_002)
+
 
     def test_temporary_folders_count_toward_the_session_project(self):
         self.write([reply("m1", 5), reply("m2", 5),
@@ -164,6 +219,27 @@ class Projects(unittest.TestCase):
         self.assertEqual(guess("low-frequency-amplifier", [], [], {".kicad_sch": 50}), "hardware")
         self.assertEqual(guess("spin-controller", [], ["firmware"], {".v": 80, ".py": 20}), "firmware")
         self.assertEqual(guess("misc", [], [], {}), "writing")
+
+
+class Estimates(unittest.TestCase):
+    def test_lines_skip_copies_generated_files_and_repeats(self):
+        commits = [
+            {"hash": "a", "time": 1, "files": [("src/a.py", 100), ("_legacy/other/b.py", 500), ("data/wave.csv", 9000),
+                                                ("notes.md", 20), ("big.py", 5000)]},
+            {"hash": "b", "time": 2, "files": [("copy/a.py", 100), ("small.py", 10), ("x/small.py", 10)]},
+        ]
+        self.assertEqual(from_git.written_lines(commits), {"a": (100, 20, {".py": 100}), "b": (20, 0, {".py": 20})})
+
+    def test_only_real_commits_link_a_session(self):
+        for command in ('git add . && git commit -qm x', 'git -C "C:/a b/repo" commit -m x', "git -c user.name=me commit"):
+            self.assertTrue(from_git._COMMIT_COMMAND.search(command), command)
+        for command in ('re.compile(r"git (?:-C \\S+ )?commit")', 'git log --format=commit', 'echo git and commit',
+                        'python dashboard.py --estimate-from-git commit'):
+            self.assertFalse(from_git._COMMIT_COMMAND.search(command), command)
+
+    def test_paths_compare_across_shells(self):
+        self.assertEqual(from_git.path_key("/c/Users/me/Proj/"), from_git.path_key(r"C:\Users\me\Proj"))
+        self.assertEqual(from_git.path_key(r"C:\Users\me\Proj\.claude\worktrees\x"), "c:/users/me/proj")
 
 
 class Money(unittest.TestCase):

@@ -37,6 +37,7 @@
     <label>Project <select id="project"></select></label>
     <label>Type of work <select id="type"></select></label>
     <button type="button" id="clear" class="link">Clear filters</button>
+    <label id="estimates-toggle" class="toggle" hidden><input type="checkbox" id="estimates"> Include estimates</label>
   </div>
 
   <p id="notice" class="notice" role="status" hidden></p>
@@ -53,6 +54,7 @@
       </div>
     </div>
     <div id="legend" class="legend"></div>
+    <p id="estimate-note" class="muted note" hidden></p>
     <div id="trend" class="chart"></div>
     <details><summary>Show as a table</summary><div id="trend-table" class="scroll"></div></details>
   </section>
@@ -146,6 +148,11 @@
   </form>
 </dialog>
 <div id="tip" role="status" hidden></div>
+<svg class="defs" aria-hidden="true" focusable="false">
+  <pattern id="estimate-hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+    <rect width="2" height="5" fill="var(--estimate)"></rect>
+  </pattern>
+</svg>
 <script src="app.js"></script>
 </body>
 </html>

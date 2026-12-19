@@ -1,6 +1,7 @@
 """Run with: python -m unittest discover tests"""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,16 @@ from usage import merge, pool, report, scan
 
 NOW = int(time.time())
 REPO = "github.com/me/optics"
+
+
+def setUpModule():
+    """Keep the real data folder (settings, estimates) out of these tests."""
+    global _home
+    _home = tempfile.TemporaryDirectory()
+    env = mock.patch.dict(os.environ, {"CLAUDE_DASHBOARD_HOME": _home.name})
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+    unittest.addModuleCleanup(_home.cleanup)
 
 
 def computer(cid, projects, replies=(), edits=(), totals=(), sessions=None, settings=None):
@@ -98,6 +109,43 @@ class Sessions(unittest.TestCase):
     def test_one_computer_gives_the_same_figures_as_before(self):
         a = computer("a", {"p": ("~/x", "")}, [("m1", 500, "s", "p", 100), ("m2", 400, "z", "p", 9)], totals=[("s", 600, "p", 150)])
         self.assertEqual(output(combined(a)), 159)
+
+
+def estimates(*rows):
+    """rows: (commit hash, seconds ago, project, USD)"""
+    return {"summary": {"central": {"usd": sum(r[3] for r in rows)}, "low": {"usd": 1}, "high": {"usd": 9}, "measured": True},
+            "rows": [{"hash": h, "time": NOW - ago, "project": p, "tokens": 10, "usd": usd, "lines": 5, "docs": 0}
+                     for h, ago, p, usd in rows]}
+
+
+class Estimates(unittest.TestCase):
+    def test_every_computers_estimate_counts_once(self):
+        day = 86400
+        a = computer("a", {"p": ("~/optics", REPO)}, [("m1", 100, "s", "p", 10)])
+        a["estimates"] = estimates(("c1", 90 * day, "~/optics", 1.0),            # joins the project a has logged
+                                   ("c2", 80 * day, "~/Desktop/new-thing", 2.0))  # only estimated: keeps its folder
+        b = computer("b", {"q": ("~/code/optics", REPO)}, [("m2", 70 * day, "s2", "q", 10)])
+        b["estimates"] = estimates(("c1", 90 * day, "~/code/optics", 1.0),       # a estimated it too
+                                   ("c3", 70 * day + 60, "~/code/optics", 4.0))  # b logged work a minute later
+        data = combined(a, b)
+        rows = sorted((r[3], r[6], data["projects"][r[1]]["path"]) for r in data["estimated"])
+        self.assertEqual([(usd, where) for usd, where, _ in rows], [(1.0, 0), (2.0, 0)])
+        self.assertEqual(rows[0][2], data["projects"][data["usage"][0][1]]["path"])
+        self.assertEqual(rows[1][2], "~/Desktop/new-thing")
+        self.assertEqual((data["estimate"]["central"]["usd"], data["estimate"]["low"]["usd"]), (3.0, 1))
+
+    def test_export_writes_home_as_tilde(self):
+        home, folder = scan.data_dir(), scan.data_dir() / "out"
+        folder.mkdir()
+        self.addCleanup(shutil.rmtree, folder)
+        rows = [{"hash": "c1", "time": NOW, "project": str(home / "optics"), "repo": "optics", "tokens": 1, "usd": 0.5,
+                 "lines": 2, "docs": 0}]
+        (home / "estimates.json").write_text(json.dumps({"rows": rows}), encoding="utf-8")
+        self.addCleanup((home / "estimates.json").unlink)
+        self.assertTrue(merge.export_estimates(folder, home))
+        self.assertFalse(merge.export_estimates(folder, home))  # unchanged, so nothing to upload
+        saved = json.loads((folder / "estimates.json").read_text(encoding="utf-8"))["rows"]
+        self.assertEqual(saved, [{"hash": "c1", "time": NOW, "project": "~/optics", "tokens": 1, "usd": 0.5, "lines": 2, "docs": 0}])
 
 
 class Matching(unittest.TestCase):

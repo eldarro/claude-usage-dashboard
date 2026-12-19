@@ -12,9 +12,10 @@ from .pricing import CHECKED, cost
 from .scan import data_dir, parent, strip_worktree
 
 # Opening one of these means "no particular project", so use the folder below it.
+# Combined computers write the home folder as ~, so the same folders are matched in that form too.
 _CONTAINERS = re.compile(
-    r"^([A-Za-z]:|)$|^([A-Za-z]:)?[\\/](Users|home)([\\/][^\\/]+([\\/]OneDrive[^\\/]*)?"
-    r"([\\/](Desktop|Documents|Downloads))?)?$", re.I)
+    r"^([A-Za-z]:|)$|^(([A-Za-z]:)?[\\/](Users|home)[\\/][^\\/]+|~)(([\\/]OneDrive[^\\/]*)?"
+    r"([\\/](Desktop|Documents|Downloads))?)?$|^([A-Za-z]:)?[\\/](Users|home)$", re.I)
 
 # Claude also works in folders like /tmp/claude-1000/.../scratchpad. On Windows they are below AppData.
 _TEMPORARY = re.compile(r"(^|[\\/])(tmp|temp|scratchpad)([\\/]|$)|^(/private)?/var/folders/|[\\/]AppData$", re.I)
@@ -72,6 +73,24 @@ def save_settings(changes):
     os.replace(tmp, data_dir() / "settings.json")
 
 
+def estimate_row_ok(r):
+    return (isinstance(r, dict) and isinstance(r.get("project"), str)
+            and all(isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)
+                    for k in ("time", "tokens", "usd", "lines", "docs")))
+
+
+def load_estimates():
+    """estimates.json, written by `dashboard.py --estimate-from-git`, or None."""
+    try:
+        raw = json.loads((data_dir() / "estimates.json").read_text(encoding="utf-8"))
+        rows = [r for r in raw["rows"] if estimate_row_ok(r)]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    summary = {k: raw.get(k) for k in ("made", "first", "last", "commits", "repositories", "central", "low", "high")}
+    summary["measured"] = bool((raw.get("rate") or {}).get("measured"))
+    return rows, summary
+
+
 def project_finder(roots):
     """Return cwd -> project path, rolling subfolders and worktrees up to the folder that was opened."""
     known = {r.lower() for r in roots if not _CONTAINERS.match(r)}
@@ -114,7 +133,8 @@ def session_projects(db, find):
     return {session: paths.most_common(1)[0][0] for session, paths in replies.items()}
 
 
-def build(db, settings=None):
+def build(db, settings=None, estimates=None):
+    """estimates: (rows, summary) to show instead of this computer's estimates.json, as combined computers do."""
     settings = settings or load_settings()
     find = project_finder([r for r, in db.execute("SELECT path FROM roots")])
     main_project = session_projects(db, find)
@@ -156,6 +176,18 @@ def build(db, settings=None):
         cell[0] += added
         cell[1] += removed
 
+    # Usage estimated from git history for time the logs no longer cover. Kept apart from logged usage.
+    loaded = load_estimates() if estimates is None else estimates
+    estimated = defaultdict(lambda: [0, 0.0, 0, 0])
+    for r in loaded[0] if loaded else ():
+        p = project(None, r["project"])  # an estimate belongs to no session
+        for ext, n in (r.get("exts") or {}).items():
+            if isinstance(n, int):
+                ext_lines[p][ext] += n
+        cell = estimated[int(r["time"]) // 3600, p, r.get("computer", 0)]
+        for i, k in enumerate(("tokens", "usd", "lines", "docs")):
+            cell[i] += r[k]
+
     titles = {i: (t, s) for i, t, s in db.execute("SELECT id, title, signals FROM sessions")}
     title_hits = defaultdict(list)
     ids = list(sessions)
@@ -190,4 +222,8 @@ def build(db, settings=None):
         "usage": [[*k, *v[:4], round(v[4], 6), v[5]] for k, v in sorted(rows.items())],
         # [hour, project, session, kind, lines added, lines removed]
         "edits": [[*k, *v] for k, v in sorted(edits.items())],
+        # [hour, project, tokens, USD, lines of code, lines of documents, computer], estimated from git history
+        "estimated": [[hour, p, v[0], round(v[1], 6), v[2], v[3], computer]
+                      for (hour, p, computer), v in sorted(estimated.items())],
+        "estimate": loaded[1] if loaded else None,
     }

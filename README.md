@@ -24,6 +24,8 @@ To use it on another computer, clone this repository there and start it the same
 | `--connect OWNER/NAME` | [Combine computers](#combine-your-computers) through this private GitHub repository |
 | `--name NAME` | What to call this computer, used with `--connect` |
 | `--sync` | Upload this computer's results and exit |
+| `--estimate-from-git [FOLDER ...]` | Estimate usage whose logs were deleted, from git history, then exit. See below |
+| `--author NAME_OR_EMAIL` | With `--estimate-from-git`: also count commits by this name or email as yours |
 
 ## Combine your computers
 
@@ -38,7 +40,7 @@ You need [Git](https://git-scm.com) on each computer. On a computer without a sc
 
 **Your GitHub sign-in stays with Git.** The dashboard doesn't ask for a key or password, and doesn't store one. It runs Git, which uses the sign-in or SSH key you already have. For SSH, enter the address as `git@github.com:your-name/pooled-claude-usage.git`.
 
-**What is uploaded:** project folder names and paths, the address of each project's Git repository, session titles, and for each reply and edit the time, model, and token or line counts. Your messages, Claude's answers and your code are not uploaded.
+**What is uploaded:** project folder names and paths, the address of each project's Git repository, session titles, and for each reply and edit the time, model, and token or line counts. If you [estimated older usage from git](#estimate-usage-from-before-your-logs), the estimate is uploaded too: for each commit, its id, time, folder and counts. Your messages, Claude's answers and your code are not uploaded.
 
 **The repository must be private.** The dashboard checks this before every upload and uploads nothing if the repository is public or GitHub can't be reached.
 
@@ -101,6 +103,26 @@ Then do one of these:
   ```
 
   The setting applies only to that computer. Longer history takes more disk space, and sessions that are already deleted don't come back.
+
+## Estimate usage from before your logs
+
+If Claude Code already deleted older sessions, the dashboard can estimate them from your git history:
+
+```
+python dashboard.py --estimate-from-git
+```
+
+It reads every git repository in your home folder (or the folders you name) and keeps your own commits, the ones by git's `user.name` or `user.email`. Then:
+
+1. It finds the commits that sessions still in the logs made, and measures how many tokens one committed line of code took on this computer.
+2. It applies that rate to your commits from before the logs, starting from your first Claude Code use. It counts commits with a "Co-Authored-By: Claude" line, and others in repositories where Claude was used.
+3. It leaves out copied folders (such as `_legacy` or `resources`), generated files over 3,000 lines, and data files.
+
+The page shows the result as hatched bars, marked as estimates, with a likely range. Use **Include estimates** to turn them off. Plan capacity, sessions and models count logged use only.
+
+Treat it as a rough figure. Work that never ended in a commit is only in the high end of the range. Code you wrote yourself in those repositories counts as Claude's. The estimate is kept in `estimates.json` in the data folder. Run the command again to update it. Time already covered by the dashboard's own records is never estimated.
+
+When you combine computers, each computer uploads its estimate and the combined view adds them all. A commit that several computers estimated counts once. An estimated commit is left out when any computer logged work in the same project within 15 minutes of it, because that work is already counted. Other computers show the estimates once they run this version of the dashboard.
 
 ## Tests
 
