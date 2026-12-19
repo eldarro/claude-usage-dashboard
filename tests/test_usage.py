@@ -1,0 +1,182 @@
+"""Run with: python -m unittest discover tests"""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from usage import report, scan
+from usage.capacity import WEEK, estimate
+from usage.classify import guess
+from usage.pricing import cost, normalise
+
+NOW = int(time.time())
+
+
+def stamp(seconds_ago):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(NOW - seconds_ago))
+
+
+def reply(mid, out, ago=100, cwd="/home/me/proj", model="claude-opus-5-5", content=(), **usage):
+    return {"type": "assistant", "sessionId": "s1", "cwd": cwd, "timestamp": stamp(ago), "uuid": f"{mid}-{out}",
+            "message": {"id": mid, "model": model, "content": list(content),
+                        "usage": {"input_tokens": 10, "output_tokens": out, **usage}}}
+
+
+def call(tid, name, **args):
+    return {"type": "tool_use", "id": tid, "name": name, "input": args}
+
+
+def result(tid, error=False, **detail):
+    return {"type": "user", "sessionId": "s1", "cwd": "/home/me/proj", "timestamp": stamp(90),
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": error, "content": ""}]},
+            **({"toolUseResult": detail} if detail else {})}
+
+
+class Logs(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.logs = self.dir / "projects"
+        saved = {k: os.environ.get(k) for k in ("CLAUDE_DASHBOARD_HOME",)}
+        os.environ["CLAUDE_DASHBOARD_HOME"] = str(self.dir / "home")
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.update({k: v}) for k, v in saved.items()])
+        folders = scan.log_folders
+        scan.log_folders = lambda extra=(): [self.logs]
+        self.addCleanup(setattr, scan, "log_folders", folders)
+        self.db = scan.connect()
+        self.addCleanup(self.db.close)
+
+    def write(self, records, name="-home-me-proj/s1.jsonl"):
+        path = self.logs / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        return path
+
+    def edits(self):
+        return self.db.execute("SELECT ext, kind, added, removed, scratch FROM edits ORDER BY id").fetchall()
+
+    def test_streamed_reply_counts_once_at_its_final_size(self):
+        self.write([reply("m1", 5), reply("m1", 400), reply("m1", 80), reply("m2", 7)])
+        scan.scan(self.db)
+        self.assertEqual(self.db.execute("SELECT id, out FROM messages ORDER BY id").fetchall(), [("m1", 400), ("m2", 7)])
+
+    def test_forked_session_does_not_double_count(self):
+        self.write([reply("m1", 400)])
+        self.write([{**reply("m1", 400), "sessionId": "s2"}], "-home-me-proj/s2.jsonl")
+        scan.scan(self.db)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM messages").fetchone(), (1,))
+
+    def test_history_survives_deleted_log(self):
+        path = self.write([reply("m1", 400)])
+        self.assertEqual(scan.scan(self.db), 1)
+        self.assertEqual(scan.scan(self.db), 0)
+        path.unlink()
+        scan.scan(self.db)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM messages").fetchone(), (1,))
+
+    def test_lines_from_diff_and_from_helper_agents(self):
+        self.write([
+            reply("m1", 5, content=[call("t1", "Edit", file_path="/p/a.py", old_string="x", new_string="y")]),
+            result("t1", structuredPatch=[{"lines": ["-x", "+y", "+z", " same"]}]),
+            reply("m2", 5, content=[call("t2", "Edit", file_path="/p/b.py", old_string="a\nb", new_string="a\nc\nd")]),
+            result("t2"),
+            reply("m3", 5, content=[call("t3", "Write", file_path="/p/n.md", content="one\ntwo\n")]),
+            result("t3"),
+            reply("m4", 5, content=[call("t4", "Write", file_path="/p/n.md", content="one\ntwo\nthree\n")]),
+            result("t4"),
+            reply("m5", 5, content=[call("t5", "Write", file_path="/p/failed.py", content="one")]),
+            result("t5", error=True)])
+        scan.scan(self.db)
+        self.assertEqual(self.edits(), [(".py", "code", 2, 1, 0), (".py", "code", 2, 1, 0), (".md", "docs", 2, 0, 0), (".md", "docs", 1, 0, 0)])
+
+    def test_files_written_through_the_shell(self):
+        command = "T=/tmp/work\ncat > src/a.py <<'EOF'\nx = 1\ny = 2\nEOF\ncat <<EOF > \"$T/b.py\"\nz\nEOF\npython - <<'E'\nprint(1)\nE"
+        self.write([reply("m1", 5, content=[call("t1", "Bash", command=command)]), result("t1")])
+        scan.scan(self.db)
+        self.assertEqual(self.edits(), [(".py", "code", 2, 0, 0), (".py", "code", 1, 0, 1)])
+
+    def test_unlogged_requests_are_added_once(self):
+        state = {"type": "cost-state", "sessionId": "s1", "startTime": (NOW - 200) * 1000, "modelUsage": {
+            "claude-opus-5-5[1m]": {"inputTokens": 60, "outputTokens": 500, "cacheReadInputTokens": 0}}}
+        self.write([reply("m1", 400), state])
+        scan.scan(self.db)
+        os.utime(self.logs / "-home-me-proj/s1.jsonl", (NOW + 5, NOW + 5))
+        scan.scan(self.db)
+        self.assertEqual(self.db.execute("SELECT SUM(inp), SUM(out), COUNT(*) FROM messages").fetchone(), (60, 500, 2))
+
+    def test_report_and_type_override(self):
+        self.write([reply("m1", 1_000_000, cwd="/home/me/proj/deep/er", cache_read_input_tokens=1_000_000), reply("m2", 5, model="claude-new-9")])
+        self.write([reply("m3", 5, cwd="/home/me/proj")], "-home-me-proj/s3.jsonl")
+        scan.scan(self.db)
+        data = report.build(self.db)
+        self.assertEqual([p["path"] for p in data["projects"]], ["/home/me/proj"])
+        self.assertAlmostEqual(sum(r[8] for r in data["usage"]), 20.20014, places=3)
+        self.assertEqual(list(data["unpriced"]), ["claude-new-9"])
+        report.save_settings({"types": {"/home/me/proj": "firmware"}})
+        self.assertEqual(report.build(self.db)["projects"][0]["type"], "firmware")
+        for bad in ({"types": {"x": "nope"}}, {"plan_price": -1}, {"plan_price": "5"}, {"other": 1},
+                    {"reading": {"percent": 150, "resets_at": NOW + 60}}, {"reading": {"percent": 10, "resets_at": NOW - 60}}):
+            with self.assertRaises(ValueError, msg=bad):
+                report.save_settings(bad)
+
+
+class Projects(unittest.TestCase):
+    def test_subfolders_worktrees_and_containers(self):
+        find = report.project_finder([r"C:\Users\me\Desktop", r"C:\Users\me\Desktop\optics", r"E:\My model"])
+        for cwd, expected in {
+            r"C:\Users\me\Desktop\optics\src": r"C:\Users\me\Desktop\optics",
+            r"c:\Users\me\Desktop\optics\.claude\worktrees\abc\src": r"c:\Users\me\Desktop\optics",
+            r"C:\Users\me\Desktop\other\x": r"C:\Users\me\Desktop\other",
+            r"C:\Users\me\Desktop": r"C:\Users\me\Desktop",
+            r"E:\My model\analysis\rf": r"E:\My model",
+        }.items():
+            self.assertEqual(find(cwd), expected)
+        self.assertEqual(scan.root_of(r"E:\My model\analysis", "E--My-model"), r"E:\My model")
+
+    def test_guess(self):
+        self.assertEqual(guess("low-frequency-amplifier", [], [], {".kicad_sch": 50}), "hardware")
+        self.assertEqual(guess("spin-controller", [], ["firmware"], {".v": 80, ".py": 20}), "firmware")
+        self.assertEqual(guess("misc", [], [], {}), "writing")
+
+
+class Money(unittest.TestCase):
+    def test_matches_a_total_recorded_by_claude(self):
+        # Figures from a real session's own cost record: $11.496494
+        self.assertAlmostEqual(cost("claude-fable-5-2", 7087, 153732, 3980471, 356, 280679), 11.496494, places=5)
+
+    def test_multipliers_and_names(self):
+        self.assertAlmostEqual(cost("claude-opus-5-5", 1e6, 0, 0, 0, 0, fast=True, us=True), 8.8)
+        self.assertAlmostEqual(cost("claude-haiku-5-5", 1e6, 0, 0, 0, 0, long_prompt=True), 0.5)
+        self.assertIsNone(cost("claude-unknown", 1, 1, 1, 1, 1))
+        for name, expected in {"claude-opus-4-5-20251101": "claude-opus-4-5", "us.anthropic.claude-opus-4-5-20251101-v1:0": "claude-opus-4-5",
+                               "claude-sonnet-4-20250514": "claude-sonnet-4", "claude-opus-5-5[1m]": "claude-opus-5-5", "claude-opus-5": "claude-opus-5"}.items():
+            self.assertEqual(normalise(name), expected)
+
+
+class Capacity(unittest.TestCase):
+    end = 1_800_000_000
+
+    def test_busiest_week_sets_the_value(self):
+        usage = [(self.end - 2 * WEEK, 100, 1000), (self.end - WEEK + 5, 30, 300)]
+        c = estimate(usage, {self.end: (10, self.end - 10)}, None, self.end - 1)
+        self.assertEqual((c["weekly_value"], c["basis"]), (300, "reading"))  # $30 was 10%, so a week is $300
+        c = estimate(usage, {}, 100, self.end - 1)
+        self.assertEqual(c["basis"], "yours")
+        self.assertEqual(estimate(usage, {self.end: (60, self.end - 10)}, None, self.end - 1)["basis"], "peak")
+
+    def test_reading_covers_use_on_other_computers(self):
+        usage = [(self.end - 2 * WEEK, 100, 1000), (self.end - WEEK + 5, 1, 10)]
+        last = estimate(usage, {self.end: (80, self.end - 10)}, None, self.end - 1)["weeks"][-1]
+        self.assertAlmostEqual(last["unused"], 20, places=1)
+
+    def test_no_usage(self):
+        self.assertIsNone(estimate([], {}, None, self.end))
+
+
+if __name__ == "__main__":
+    unittest.main()

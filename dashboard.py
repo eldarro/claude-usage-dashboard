@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Claude usage dashboard. Run `python dashboard.py` and it opens in your browser."""
+import argparse
+import json
+import sys
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from usage import report, scan
+
+WEB = Path(__file__).parent / "web"
+PAGES = {
+    "/": ("index.html", "text/html"),
+    "/app.js": ("app.js", "text/javascript"),
+    "/style.css": ("style.css", "text/css"),
+}
+scan_lock = threading.Lock()
+extra_folders = []
+
+
+def progress(done, total):
+    if sys.stdout.isatty() or done == total:
+        print(f"\rReading session logs: {done} of {total}", end="\n" if done == total else "", flush=True)
+
+
+def current_data():
+    with scan_lock:
+        db = scan.connect()
+        try:
+            scan.scan(db, extra_folders, progress)
+            return report.build(db)
+        finally:
+            db.close()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def is_local(self):
+        # Stops other websites from reaching this server through the browser.
+        return (self.headers.get("Host") or "").rsplit(":", 1)[0] in ("127.0.0.1", "localhost")
+
+    def reply(self, status, body, kind="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", f"{kind}; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src data:; style-src 'self' 'unsafe-inline'")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if not self.is_local():
+            self.reply(403, {"error": "Only available on this computer"})
+        elif path in PAGES:
+            name, kind = PAGES[path]
+            self.reply(200, (WEB / name).read_bytes(), kind)
+        elif path == "/api/data":
+            self.reply(200, current_data())
+        else:
+            self.reply(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if not self.is_local() or self.headers.get("Content-Type") != "application/json":
+            return self.reply(403, {"error": "Not allowed"})
+        if self.path != "/api/settings":
+            return self.reply(404, {"error": "Not found"})
+        try:
+            changes = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1_000_000)))
+            if not isinstance(changes, dict):
+                raise ValueError("Expected an object")
+            report.save_settings(changes)
+        except ValueError as e:
+            return self.reply(400, {"error": str(e)})
+        self.reply(200, current_data())
+
+    def log_message(self, *args):
+        pass
+
+
+def main():
+    p = argparse.ArgumentParser(description="Dashboard of Claude usage on this computer.")
+    p.add_argument("--port", type=int, default=8377)
+    p.add_argument("--no-browser", action="store_true", help="don't open the browser")
+    p.add_argument("--logs", action="append", default=[], metavar="FOLDER",
+                   help="also read session logs from this folder (can be repeated)")
+    args = p.parse_args()
+    extra_folders.extend(args.logs)
+
+    folders = scan.log_folders(extra_folders)
+    if not folders:
+        print("No Claude session logs found on this computer. Looked in ~/.claude/projects.\n"
+              "If yours are elsewhere, add: --logs FOLDER")
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    except OSError:
+        sys.exit(f"Port {args.port} is in use. The dashboard may already be open at "
+                 f"http://localhost:{args.port}. To use another port, add: --port {args.port + 1}")
+    current_data()
+    url = f"http://localhost:{args.port}"
+    print(f"Dashboard: {url}\nPress Ctrl+C to stop.")
+    if not args.no_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

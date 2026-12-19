@@ -1,0 +1,169 @@
+"""Turn the database into the compact JSON the dashboard page draws from."""
+import json
+import os
+import platform
+import re
+import time
+from collections import Counter, defaultdict
+
+from .capacity import WEEK, estimate
+from .classify import TYPES, guess
+from .pricing import CHECKED, cost
+from .scan import data_dir, parent, strip_worktree
+
+# Opening one of these means "no particular project", so use the folder below it.
+_CONTAINERS = re.compile(
+    r"^([A-Za-z]:|)$|^([A-Za-z]:)?[\\/](Users|home)([\\/][^\\/]+([\\/]OneDrive[^\\/]*)?"
+    r"([\\/](Desktop|Documents|Downloads))?)?$", re.I)
+
+DEFAULT_SETTINGS = {
+    "types": {},           # project path -> type chosen by the user
+    "readings": {},        # week end (epoch seconds) -> [percent used, time of reading]
+    "weekly_value": None,  # user's own figure for a full week, in USD
+    "plan_price": None,    # subscription price per month, in USD
+}
+
+
+def load_settings():
+    try:
+        saved = json.loads((data_dir() / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    return {**DEFAULT_SETTINGS, **{k: v for k, v in saved.items() if k in DEFAULT_SETTINGS}}
+
+
+def _number(name, value, top=None):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or (top and value > top):
+        raise ValueError(f"{name} must be a number" + (f" from 0 to {top}" if top else ", zero or above"))
+    return value
+
+
+def save_settings(changes):
+    """Check and store changed settings. Raises ValueError on a bad value."""
+    current = load_settings()
+    for key, value in changes.items():
+        if key == "types":
+            if not isinstance(value, dict) or any(v not in TYPES for v in value.values() if v is not None):
+                raise ValueError("Unknown type of work")
+            current["types"] = {k: v for k, v in {**current["types"], **value}.items() if v}
+        elif key == "reading":
+            if not isinstance(value, dict):
+                raise ValueError("The reading needs a percentage and a reset time")
+            percent = _number("Percent used", value.get("percent"), 100)
+            resets = int(_number("Reset time", value.get("resets_at")))
+            now = int(time.time())
+            if not now < resets <= now + WEEK:
+                raise ValueError("The reset time must be within the next 7 days")
+            current["readings"] = {**current["readings"], str(resets): [percent, now]}
+        elif key in ("weekly_value", "plan_price"):
+            current[key] = None if value is None else _number("Amount", value)
+        else:
+            raise ValueError(f"Unknown setting: {key}")
+    tmp = data_dir() / "settings.json.tmp"
+    tmp.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    os.replace(tmp, data_dir() / "settings.json")
+    return current
+
+
+def project_finder(roots):
+    """Return cwd -> project path, rolling subfolders and worktrees up to the folder that was opened."""
+    known = {r.lower() for r in roots if not _CONTAINERS.match(r)}
+    cache = {}
+
+    def find(cwd):
+        if cwd in cache:
+            return cache[cwd]
+        path = strip_worktree(cwd or "")
+        if "scratch-workspaces" in path:
+            result = "Sessions without a folder"
+        elif "local-agent-mode-sessions" in path:
+            result = "Cowork sessions"
+        else:
+            result, p, below = None, path, path
+            while p and not result:
+                if p.lower() in known:
+                    result = p
+                elif _CONTAINERS.match(p):
+                    result = below
+                below, p = p, parent(p)
+            result = result or path or "Unknown folder"
+        cache[cwd] = result
+        return result
+
+    return find
+
+
+def build(db):
+    settings = load_settings()
+    find = project_finder([r for r, in db.execute("SELECT path FROM roots")])
+    projects, sessions, models = {}, {}, {}
+    spelled = {}  # Windows paths can differ only in case
+
+    def index(table, key):
+        return table.setdefault(key, len(table))
+
+    def project(cwd):
+        path = find(cwd)
+        return index(projects, spelled.setdefault(path.lower(), path))
+
+    rows, unpriced = defaultdict(lambda: [0, 0, 0, 0, 0.0, 0]), Counter()
+    for (hour, session, cwd, model, inp, out, read, w5, w1, searches, fast, us, long, n) in db.execute(
+            "SELECT ts/3600, session, cwd, model, SUM(inp), SUM(out), SUM(cache_read), SUM(write_5m), SUM(write_1h), "
+            "SUM(searches), fast, us, long_prompt, COUNT(*) FROM messages GROUP BY 1,2,3,4,fast,us,long_prompt"):
+        usd = cost(model, inp, out, read, w5, w1, searches, fast, us, long)
+        if usd is None:
+            unpriced[model] += inp + out + read + w5 + w1
+        row = rows[hour, project(cwd), index(models, model), index(sessions, session)]
+        for i, v in enumerate((inp, out, read, w5 + w1, usd or 0.0, n)):
+            row[i] += v
+
+    edits, ext_lines, signals = defaultdict(lambda: [0, 0]), defaultdict(Counter), defaultdict(list)
+    for ts, session, cwd, ext, kind, added, removed, scratch, found in db.execute(
+            "SELECT ts, session, cwd, ext, kind, added, removed, scratch, signals FROM edits"):
+        p = project(cwd)
+        signals[p].append(found)
+        if not scratch:
+            ext_lines[p][ext] += added
+        elif kind == "code":
+            kind = "temporary"  # real work, but not saved in the project
+        else:
+            continue
+        cell = edits[ts // 3600, p, index(sessions, session), kind]
+        cell[0] += added
+        cell[1] += removed
+
+    titles = {i: (t, s) for i, t, s in db.execute("SELECT id, title, signals FROM sessions")}
+    title_hits = defaultdict(list)
+    ids = list(sessions)
+    for p, s in {(k[1], k[3]) for k in rows}:
+        if ids[s] in titles:
+            title_hits[p].append(titles[ids[s]][1])
+
+    chosen = {k.lower(): v for k, v in settings["types"].items()}
+    out_projects = []
+    for path, i in projects.items():
+        name = re.split(r"[\\/]", path)[-1] or path
+        # The parent folder helps when the name alone says little, e.g. "Papers\\draft 2".
+        hint = path if _CONTAINERS.match(parent(path)) else "/".join(re.split(r"[\\/]", path)[-2:])
+        guessed = guess(re.sub(r"^.*[\\/]Desktop[\\/]", "", hint), title_hits[i], signals[i], ext_lines[i])
+        out_projects.append({"path": path, "name": name, "guess": guessed, "type": chosen.get(path.lower(), guessed)})
+
+    now = int(time.time())
+    everything = [(k[0] * 3600, v[4], sum(v[:4])) for k, v in rows.items()]
+    return {
+        "computer": platform.node(),
+        "generated": now,
+        "prices_checked": CHECKED,
+        "types": TYPES,
+        "settings": {k: v for k, v in settings.items() if k != "types"},
+        "capacity": estimate(everything, {int(k): tuple(v) for k, v in settings["readings"].items()},
+                             settings["weekly_value"], now),
+        "projects": out_projects,
+        "models": list(models),
+        "sessions": [titles.get(s, ("Untitled session", ""))[0] for s in ids],
+        "unpriced": dict(unpriced),
+        # [hour, project, model, session, input, output, cache read, cache write, USD, replies]
+        "usage": [[*k, *v[:4], round(v[4], 6), v[5]] for k, v in sorted(rows.items())],
+        # [hour, project, session, kind, lines added, lines removed]
+        "edits": [[*k, *v] for k, v in sorted(edits.items())],
+    }

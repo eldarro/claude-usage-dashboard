@@ -1,0 +1,447 @@
+"use strict";
+
+const $ = id => document.getElementById(id);
+const HOUR = 3600, DAY = 86400, WEEK = 7 * DAY;
+let data;
+const view = { unit: "all", offset: 0, project: "", type: "", measure: "cost", sort: "cost", desc: true };
+try { Object.assign(view, JSON.parse(localStorage.getItem("view")), { offset: 0 }); } catch { /* first visit */ }
+
+// ------------------------------------------------------------------ helpers
+
+const SVG_TAGS = new Set(["svg", "g", "path", "line", "text"]);
+
+function el(tag, props = {}, ...children) {
+  const node = SVG_TAGS.has(tag) ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (k === "style") Object.assign(node.style, v);
+    else if (v === true && !k.startsWith("aria-")) node.setAttribute(k, "");
+    else if (v != null && (v !== false || k.startsWith("aria-"))) node.setAttribute(k, v);
+  }
+  node.append(...children.flat().filter(c => c != null));
+  return node;
+}
+
+const whole = n => Math.round(n).toLocaleString("en-US");
+const money = n => "$" + n.toLocaleString("en-US", n > 0 && n < 100 ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : { maximumFractionDigits: 0 });
+const axisMoney = n => "$" + n.toLocaleString("en-US", { maximumFractionDigits: 2 });
+const compact = n => n < 10000 ? whole(n) : new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(n);
+const percent = n => n > 0 && n < .01 ? "<1%" : Math.round(n * 100) + "%";
+const plural = (n, word) => `${whole(n)} ${word}${n === 1 ? "" : "s"}`;
+const day = (t, opts = { month: "short", day: "numeric", year: "numeric" }) => new Date(t * 1000).toLocaleDateString("en-US", opts);
+const sum = (rows, pick) => rows.reduce((a, r) => a + pick(r), 0);
+const groupSum = (rows, key, pick) => {
+  const m = new Map();
+  for (const r of rows) m.set(key(r), (m.get(key(r)) || 0) + pick(r));
+  return m;
+};
+
+// ------------------------------------------------------------------ periods
+
+const at = (y, m, d) => new Date(y, m, d).getTime() / 1000;
+
+function period(unit = view.unit, offset = view.offset) {
+  const now = new Date(data.generated * 1000), y = now.getFullYear(), m = now.getMonth();
+  if (unit === "week") {
+    const monday = now.getDate() - (now.getDay() + 6) % 7 + offset * 7;
+    const start = at(y, m, monday), end = at(y, m, monday + 7);
+    return { start, end, label: `${day(start, { month: "short", day: "numeric" })} – ${day(end - 2 * HOUR)}` };
+  }
+  if (unit === "month") {
+    const start = at(y, m + offset, 1);
+    return { start, end: at(y, m + offset + 1, 1), label: day(start, { month: "long", year: "numeric" }) };
+  }
+  if (unit === "year") return { start: at(y + offset, 0, 1), end: at(y + offset + 1, 0, 1), label: String(y + offset) };
+  const first = new Date(data.first * 1000);
+  return { start: at(first.getFullYear(), first.getMonth(), first.getDate()), end: at(y, m, now.getDate() + 1), label: `Since ${day(data.first)}` };
+}
+
+/** Split a period into the columns of the chart: days, weeks or months. */
+function bins(p) {
+  const s = new Date(p.start * 1000), y = s.getFullYear(), m = s.getMonth(), d = s.getDate();
+  const out = [];
+  if (view.unit === "week" || view.unit === "month") {
+    for (let i = 0; at(y, m, d + i) < p.end; i++) {
+      const start = at(y, m, d + i);
+      out.push({ start, end: at(y, m, d + i + 1), label: view.unit === "week" ? day(start, { weekday: "short" }) : String(d + i), full: day(start, { weekday: "long", month: "long", day: "numeric" }) });
+    }
+  } else if (view.unit === "all" && p.end - p.start < 60 * WEEK) {
+    const monday = d - (s.getDay() + 6) % 7;
+    for (let i = 0; at(y, m, monday + i) < p.end; i += 7) {
+      const start = at(y, m, monday + i);
+      out.push({ start, end: at(y, m, monday + i + 7), label: day(start, { month: "short", day: "numeric" }), full: "Week of " + day(start) });
+    }
+  } else {
+    for (let i = 0; at(y, m + i, 1) < p.end; i++) {
+      const start = at(y, m + i, 1);
+      out.push({ start, end: at(y, m + i + 1, 1), label: day(start, view.unit === "all" ? { month: "short", year: "2-digit" } : { month: "short" }), full: day(start, { month: "long", year: "numeric" }) });
+    }
+  }
+  return out;
+}
+
+const isCode = e => e.kind === "code" || e.kind === "temporary";
+const typeOf = r => data.projects[r.project].type;
+const inside = p => r => r.hour * HOUR >= p.start && r.hour * HOUR < p.end;
+const matches = r => (!view.project || data.projects[r.project].path === view.project) && (!view.type || typeOf(r) === view.type);
+
+/** Unused capacity in a period: each plan week's unused amount, spread evenly over that week. */
+function unusedIn(p) {
+  return sum(data.capacity ? data.capacity.weeks : [], w => {
+    const span = w.to - w.from;
+    return span > 0 ? w.unused * Math.max(0, Math.min(w.to, p.end) - Math.max(w.from, p.start)) / span : 0;
+  });
+}
+
+// ------------------------------------------------------------------ tooltip and chart
+
+function showTip(x, y, title, rows) {
+  const tip = $("tip");
+  tip.replaceChildren(el("strong", {}, title), ...rows.map(([value, label, color]) =>
+    el("div", {}, color ? el("i", { style: { background: color } }) : null, el("b", {}, value), el("span", {}, label))));
+  tip.hidden = false;
+  const box = tip.getBoundingClientRect();
+  tip.style.left = Math.max(8, x + 16 + box.width > innerWidth ? x - box.width - 16 : x + 16) + "px";
+  tip.style.top = Math.max(8, Math.min(y + 12, innerHeight - box.height - 8)) + "px";
+}
+const hideTip = () => { $("tip").hidden = true; };
+
+function ticks(max) {
+  const size = 10 ** Math.floor(Math.log10(max / 4));
+  const step = [1, 2, 2.5, 5, 10].map(k => k * size).find(s => max / s <= 4.001);
+  return Array.from({ length: Math.ceil(max / step - 1e-9) + 1 }, (_, i) => i * step);
+}
+
+/** columns: [{label, full, parts: [{value, color}], tip: [[value, label, color]], faded}] */
+function columnChart(box, columns, { axis, height = 240, line, name }) {
+  const width = box.clientWidth;
+  if (!width) return;
+  const max = Math.max(...columns.map(c => sum(c.parts, p => p.value)), line ? line.value : 0);
+  if (!(max > 0)) return box.replaceChildren(el("p", { class: "empty" }, "No usage in this period."));
+  const scale = ticks(max), top = scale[scale.length - 1];
+  const left = 12 + Math.max(...scale.map(t => axis(t).length)) * 7, bottom = 24, head = 22;
+  const plot = height - bottom - head, slot = (width - left) / columns.length;
+  const bar = Math.min(24, Math.max(2, slot - (slot > 8 ? 4 : 1)));
+  const yOf = v => head + plot * (1 - v / top);
+  const svg = el("svg", { viewBox: `0 0 ${width} ${height}`, height, role: "img", tabindex: 0, "aria-label": `${name}. Use the arrow keys to read each column.` });
+  for (const t of scale) {
+    svg.append(
+      el("line", { x1: left, x2: width, y1: yOf(t), y2: yOf(t), stroke: t ? "var(--grid)" : "var(--axis)" }),
+      el("text", { x: left - 8, y: yOf(t) + 4, "text-anchor": "end" }, axis(t)));
+  }
+  const every = Math.ceil((Math.max(...columns.map(c => c.label.length)) * 7 + 10) / slot);
+  const groups = columns.map((c, i) => {
+    const x = left + slot * i + (slot - bar) / 2, g = el("g", { opacity: c.faded ? .35 : 1 });
+    const parts = c.parts.filter(p => p.value > 0);
+    let y = yOf(0);
+    parts.forEach((p, n) => {
+      const full = plot * p.value / top, last = n === parts.length - 1;
+      const h = Math.max(1, full - (last ? 0 : Math.min(2, full / 2))), r = last ? Math.min(4, h, bar / 2) : 0;
+      g.append(el("path", { fill: p.color, d: `M${x},${y} v${-(h - r)} q0,${-r} ${r},${-r} h${bar - 2 * r} q${r},0 ${r},${r} v${h - r} z` }));
+      y -= full;
+    });
+    svg.append(g);
+    if (i % every === 0) svg.append(el("text", { x: left + slot * (i + .5), y: height - 6, "text-anchor": "middle" }, c.label));
+    return g;
+  });
+  if (line) {
+    svg.append(
+      el("line", { x1: left, x2: width, y1: yOf(line.value), y2: yOf(line.value), stroke: "var(--ink-2)", "stroke-width": 1.5, "stroke-dasharray": "6 4" }),
+      el("text", { class: "ref", x: width, y: yOf(line.value) - 6, "text-anchor": "end" }, line.label));
+  }
+
+  let active = -1;
+  const select = (i, x, y) => {
+    if (groups[active]) groups[active].style.filter = "";
+    active = i;
+    if (i < 0) return hideTip();
+    groups[i].style.filter = "brightness(1.12)";
+    const r = svg.getBoundingClientRect();
+    showTip(x ?? r.left + left + slot * (i + .5), y ?? r.top + head, columns[i].full, columns[i].tip);
+  };
+  svg.addEventListener("pointermove", e => {
+    const i = Math.floor((e.clientX - svg.getBoundingClientRect().left - left) / slot);
+    select(i >= 0 && i < columns.length ? i : -1, e.clientX, e.clientY);
+  });
+  svg.addEventListener("pointerleave", () => select(-1));
+  svg.addEventListener("blur", () => select(-1));
+  svg.addEventListener("keydown", e => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+    if (step) { e.preventDefault(); select(Math.max(0, Math.min(columns.length - 1, active + step))); }
+    if (e.key === "Escape") select(-1);
+  });
+  box.replaceChildren(svg);
+}
+
+/** heads: [[label, isNumber]]; a cell is text or a ready-made <td>. */
+function table(heads, rows) {
+  return el("table", {},
+    el("thead", {}, el("tr", {}, heads.map(([label, num]) => el("th", { class: num && "num", scope: "col" }, label)))),
+    el("tbody", {}, rows.map(r => el("tr", {}, r.map((c, i) => c instanceof Element ? c : el("td", { class: heads[i][1] && "num" }, c))))));
+}
+
+// ------------------------------------------------------------------ sections
+
+function drawFilters(p) {
+  for (const b of $("units").children) b.setAttribute("aria-pressed", b.dataset.unit === view.unit);
+  for (const b of $("measures").children) b.setAttribute("aria-pressed", b.dataset.measure === view.measure);
+  $("period").textContent = p.label;
+  $("earlier").hidden = $("later").hidden = view.unit === "all";
+  $("earlier").disabled = p.start <= data.first;
+  $("later").disabled = view.offset >= 0;
+  const names = [...data.projects].sort((a, b) => a.name.localeCompare(b.name));
+  $("project").replaceChildren(el("option", { value: "" }, "All projects"), ...names.map(x =>
+    el("option", { value: x.path }, names.some(n => n !== x && n.name === x.name) ? x.path : x.name)));
+  $("project").value = view.project;
+  $("type").replaceChildren(el("option", { value: "" }, "All types"), ...Object.entries(data.types).map(([k, v]) => el("option", { value: k }, v)));
+  $("type").value = view.type;
+  $("clear").hidden = !view.project && !view.type;
+}
+
+function drawTiles(p, usage, edits) {
+  const before = view.unit === "all" ? null : period(view.unit, view.offset - 1);
+  const compare = before && before.end > data.first
+    ? (rows, value) => `${value(rows.filter(r => matches(r) && inside(before)(r)))} the ${view.unit} before` : () => null;
+  const code = rows => sum(rows.filter(isCode), e => e.added);
+  const lines = kind => sum(edits, e => e.kind === kind ? e.added : 0);
+  const sessions = rows => whole(new Set(rows.map(r => r.session)).size);
+  const days = new Set(usage.map(r => new Date(r.hour * HOUR * 1000).toDateString())).size;
+  const cap = data.capacity, unused = unusedIn(p), price = data.settings.plan_price;
+  const months = Math.max(0, Math.min(p.end, data.generated) - Math.max(p.start, data.first)) / (365.25 / 12 * DAY);
+  const tile = (label, value, ...notes) => el("div", { class: "tile" },
+    el("div", { class: "muted" }, label), el("div", { class: "value" }, value), notes.filter(Boolean).map(n => el("small", {}, n)));
+  $("tiles").replaceChildren(
+    tile("Cost at API prices", money(sum(usage, r => r.usd)), compare(data.usage, rows => money(sum(rows, r => r.usd))),
+      price && !view.project && !view.type && `Your plan cost about ${money(price * months)} over this time`),
+    tile("Tokens", compact(sum(usage, r => r.tokens)), `${compact(sum(usage, r => r.output))} written by Claude`,
+      compare(data.usage, rows => compact(sum(rows, r => r.tokens)))),
+    tile("Lines of code written", whole(code(edits)), `${whole(lines("temporary"))} of them in temporary scripts`,
+      `${whole(lines("docs"))} more in documents`, compare(data.edits, rows => whole(code(rows)))),
+    tile("Sessions", sessions(usage), `on ${plural(days, "active day")}`, compare(data.usage, sessions)),
+    tile("Unused plan capacity", cap ? "~" + money(unused) : "–", cap && `about ${compact(unused * cap.tokens_per_usd)} tokens at your usual mix`,
+      "Estimate, all projects"));
+}
+
+const MEASURES = {
+  cost: { title: "Cost at API prices", format: money, axis: axisMoney, pick: r => r.usd },
+  tokens: { title: "Tokens", format: compact, axis: compact, pick: r => r.tokens },
+  lines: { title: "Lines of code written", format: whole, axis: compact, pick: r => r.added },
+};
+
+function drawTrend(p, usage, edits) {
+  const { title, format, axis, pick } = MEASURES[view.measure];
+  $("trend-title").textContent = title;
+  const rows = view.measure === "lines" ? edits.filter(isCode) : usage;
+  const used = Object.keys(data.types).filter(t => rows.some(r => typeOf(r) === t && pick(r) > 0));
+  const columns = bins(p).map(b => {
+    const by = groupSum(rows.filter(inside(b)), typeOf, pick);
+    const parts = used.map(t => ({ value: by.get(t) || 0, color: `var(--${t})`, name: data.types[t] }));
+    const total = sum(parts, x => x.value);
+    const tip = parts.filter(x => x.value > 0).map(x => [format(x.value), x.name, x.color]);
+    return { ...b, parts, total, tip: tip.length === 1 ? tip : [[format(total), "in total"], ...tip] };
+  });
+  $("legend").replaceChildren(...used.map(t => el("span", {}, el("i", { class: "swatch", style: { background: `var(--${t})` } }), data.types[t])));
+  columnChart($("trend"), columns, { axis, name: title + " over time" });
+  $("trend-table").replaceChildren(table([["Period"], ...used.map(t => [data.types[t], 1]), ["Total", 1]],
+    columns.filter(c => c.total > 0).map(c => [c.full, ...c.parts.map(x => format(x.value)), format(c.total)])));
+}
+
+function drawTypes(usage, edits) {
+  const cost = groupSum(usage, typeOf, r => r.usd), lines = groupSum(edits.filter(isCode), typeOf, e => e.added);
+  const total = sum(usage, r => r.usd), max = Math.max(...cost.values(), 0);
+  const rows = [...cost].sort((a, b) => b[1] - a[1]).map(([t, v]) => el("button", {
+    type: "button", class: "type-row", "aria-pressed": view.type === t,
+    onclick: () => change({ type: view.type === t ? "" : t }),
+  },
+    el("span", {}, data.types[t]),
+    el("span", { class: "track" }, el("span", { class: "fill", style: { width: (max ? 100 * v / max : 0) + "%", background: `var(--${t})` } })),
+    el("span", { class: "num" }, money(v), el("small", {}, `${percent(total ? v / total : 0)}, ${plural(lines.get(t) || 0, "line")}`))));
+  $("by-type").replaceChildren(...(rows.length ? rows : [el("p", { class: "empty" }, "No usage in this period.")]));
+}
+
+function drawCapacity(p) {
+  const cap = data.capacity;
+  if (!cap) return $("capacity").replaceChildren(el("p", { class: "empty" }, "No usage yet."));
+  const value = money(cap.weekly_value);
+  $("capacity-note").textContent = {
+    peak: `A full week is taken as ${value}, your busiest week on this computer. The real limit may be higher.`,
+    reading: `A full week is worth about ${value}, based on a usage reading you entered.`,
+    yours: `A full week is set to ${value} in Plan settings.`,
+  }[cap.basis] + " Claude chat and other computers aren’t in these logs, so less may really have been left.";
+  const last = cap.weeks.findLastIndex(w => w.start < p.end);
+  const shown = cap.weeks.slice(Math.max(0, last - 25), last + 1);
+  columnChart($("capacity"), shown.map(w => ({
+    label: day(w.start, { month: "short", day: "numeric" }), full: `Week from ${day(w.start)}`,
+    parts: [{ value: w.usd, color: "var(--software)" }], faded: w.end <= p.start,
+    tip: [[money(w.usd), "used on this computer", "var(--software)"], ["~" + money(w.unused), "unused"],
+      ...(w.percent != null ? [[w.percent + "%", "of the limit used, as Claude reported"]] : [])],
+  })), { axis: axisMoney, height: 200, name: "Plan use by week", line: { value: cap.weekly_value, label: `Full week: ${value}` } });
+  $("capacity-table").replaceChildren(table([["Week from"], ["Used here", 1], ["Unused", 1], ["Claude’s reading", 1]],
+    [...shown].reverse().map(w => [day(w.start), money(w.usd), "~" + money(w.unused), w.percent == null ? "–" : w.percent + "%"])));
+}
+
+function drawProjects(usage, edits) {
+  const rows = new Map();
+  const row = i => {
+    if (!rows.has(i)) rows.set(i, { i, name: data.projects[i].name, type: data.types[data.projects[i].type], cost: 0, tokens: 0, lines: 0, ids: new Set(), last: 0 });
+    return rows.get(i);
+  };
+  for (const r of usage) {
+    const x = row(r.project);
+    x.cost += r.usd; x.tokens += r.tokens; x.ids.add(r.session); x.last = Math.max(x.last, r.hour * HOUR);
+  }
+  for (const e of edits) if (isCode(e)) row(e.project).lines += e.added;
+  const key = view.sort, list = [...rows.values()].map(x => ({ ...x, sessions: x.ids.size }));
+  list.sort((a, b) => (typeof a[key] === "string" ? a[key].localeCompare(b[key]) : a[key] - b[key]) * (view.desc ? -1 : 1));
+  const heads = [["name", "Project"], ["type", "Type of work"], ["cost", "Cost", 1], ["tokens", "Tokens", 1], ["lines", "Lines of code", 1], ["sessions", "Sessions", 1], ["last", "Last used", 1]];
+  if (!list.length) return $("projects").replaceChildren(el("p", { class: "empty" }, "No usage in this period."));
+  $("projects").replaceChildren(el("table", {},
+    el("thead", {}, el("tr", {}, heads.map(([k, label, num]) =>
+      el("th", { scope: "col", class: num && "num", "aria-sort": k === key ? (view.desc ? "descending" : "ascending") : null },
+        el("button", { type: "button", onclick: () => change({ sort: k, desc: k === key ? !view.desc : !!num }) }, label, k === key ? (view.desc ? " ↓" : " ↑") : ""))))),
+    el("tbody", {}, list.map(x => {
+      const p = data.projects[x.i];
+      return el("tr", {},
+        el("td", { class: "title" },
+          el("button", { type: "button", class: "link", onclick: () => change({ project: view.project === p.path ? "" : p.path }) }, p.name),
+          p.path === p.name ? null : el("small", {}, p.path)),
+        el("td", {}, el("select", { "aria-label": `Type of work for ${p.name}`, onchange: e => save({ types: { [p.path]: e.target.value } }) },
+          Object.entries(data.types).map(([k, v]) => el("option", { value: k, selected: k === p.type }, v)))),
+        ...[money(x.cost), compact(x.tokens), whole(x.lines), whole(x.sessions), x.last ? day(x.last) : "–"].map(v => el("td", { class: "num" }, v)));
+    }))));
+}
+
+const modelName = m => m.replace(/^claude-/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-(\d+)$/, " $1").replace(/^./, c => c.toUpperCase());
+
+function drawModels(usage) {
+  const rows = new Map();
+  for (const r of usage) {
+    if (!rows.has(r.model)) rows.set(r.model, [0, 0, 0, 0, 0]);
+    const x = rows.get(r.model);
+    [r.input, r.output, r.read, r.write, r.usd].forEach((v, i) => { x[i] += v; });
+  }
+  $("models").replaceChildren(table([["Model"], ["Input", 1], ["Output", 1], ["Cache reads", 1], ["Cache writes", 1], ["Cost", 1]],
+    [...rows].sort((a, b) => b[1][4] - a[1][4]).map(([m, x]) =>
+      [modelName(data.models[m]), ...x.slice(0, 4).map(compact), data.models[m] in data.unpriced ? "No price" : money(x[4])])));
+}
+
+function drawSessions(usage, edits) {
+  const lines = groupSum(edits.filter(isCode), e => e.session, e => e.added);
+  const last = new Map(), project = new Map();
+  for (const r of usage) {
+    last.set(r.session, Math.max(last.get(r.session) || 0, r.hour * HOUR));
+    project.set(r.session, r.project);
+  }
+  const top = [...groupSum(usage, r => r.session, r => r.usd)].sort((a, b) => b[1] - a[1]).slice(0, 10);
+  $("sessions").replaceChildren(table([["Session"], ["Last used", 1], ["Lines of code", 1], ["Cost", 1]], top.map(([s, usd]) => [
+    el("td", { class: "title" }, data.sessions[s], el("small", {}, data.projects[project.get(s)].name)),
+    day(last.get(s)), whole(lines.get(s) || 0), money(usd)])));
+}
+
+function draw() {
+  if (view.project && !data.projects.some(p => p.path === view.project)) view.project = "";
+  hideTip();
+  const p = period(), keep = r => matches(r) && inside(p)(r);
+  const usage = data.usage.filter(keep), edits = data.edits.filter(keep);
+  drawFilters(p);
+  drawTiles(p, usage, edits);
+  drawTrend(p, usage, edits);
+  drawTypes(usage, edits);
+  drawCapacity(p);
+  drawProjects(usage, edits);
+  drawModels(usage);
+  drawSessions(usage, edits);
+  const unpriced = Object.keys(data.unpriced);
+  $("notice").hidden = data.usage.length > 0 && !unpriced.length;
+  $("notice").textContent = data.usage.length
+    ? `No price is listed for ${unpriced.join(", ")}, so the totals leave out that cost. Add the price to usage/pricing.json.`
+    : "No Claude sessions found on this computer yet.";
+  $("source").textContent = `${data.computer}, updated ${new Date(data.generated * 1000).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })}`;
+  $("footer").textContent = `Costs use Anthropic’s API prices as of ${data.prices_checked}. On a subscription you don’t pay these amounts.`;
+}
+
+// ------------------------------------------------------------------ loading and saving
+
+function unpack(raw) {
+  raw.usage = raw.usage.map(([hour, project, model, session, input, output, read, write, usd]) =>
+    ({ hour, project, model, session, input, output, read, write, usd, tokens: input + output + read + write }));
+  raw.edits = raw.edits.map(([hour, project, session, kind, added, removed]) => ({ hour, project, session, kind, added, removed }));
+  raw.first = raw.usage.reduce((t, r) => Math.min(t, r.hour * HOUR), raw.generated);
+  return raw;
+}
+
+function change(next) {
+  Object.assign(view, next);
+  localStorage.setItem("view", JSON.stringify(view));
+  draw();
+}
+
+async function load(url, options) {
+  const response = await fetch(url, options), body = await response.json();
+  if (!response.ok) throw new Error(body.error);
+  data = unpack(body);
+  $("main").hidden = false;
+  draw();
+}
+
+async function save(changes) {
+  try {
+    await load("api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) });
+    return null;
+  } catch (e) {
+    $("notice").hidden = false;
+    return $("notice").textContent = `Couldn’t save: ${e.message}.`;
+  }
+}
+
+async function refresh() {
+  $("refresh").disabled = true;
+  try { await load("api/data"); } catch (e) {
+    console.error(e);
+    $("source").textContent = "Can’t load the usage data. Check that the dashboard program is still running, then refresh.";
+  }
+  $("refresh").disabled = false;
+}
+
+$("units").addEventListener("click", e => e.target.dataset.unit && change({ unit: e.target.dataset.unit, offset: 0 }));
+$("measures").addEventListener("click", e => e.target.dataset.measure && change({ measure: e.target.dataset.measure }));
+$("earlier").addEventListener("click", () => change({ offset: view.offset - 1 }));
+$("later").addEventListener("click", () => change({ offset: view.offset + 1 }));
+$("project").addEventListener("change", e => change({ project: e.target.value }));
+$("type").addEventListener("change", e => change({ type: e.target.value }));
+$("clear").addEventListener("click", () => change({ project: "", type: "" }));
+$("refresh").addEventListener("click", refresh);
+
+const form = $("settings-form").elements;
+$("open-settings").addEventListener("click", () => {
+  const s = data.settings, latest = Object.entries(s.readings).sort((a, b) => b[0] - a[0])[0];
+  let resets = latest ? Number(latest[0]) : 0;
+  form.percent.value = resets > data.generated ? latest[1][0] : "";
+  while (resets && resets <= data.generated) resets += WEEK;
+  const local = resets && new Date((resets - new Date(resets * 1000).getTimezoneOffset() * 60) * 1000);
+  form.resets.value = local ? local.toISOString().slice(0, 16) : "";
+  form.weekly_value.value = s.weekly_value ?? "";
+  form.plan_price.value = s.plan_price ?? "";
+  $("settings-error").textContent = "";
+  $("settings").showModal();
+});
+$("cancel-settings").addEventListener("click", () => $("settings").close());
+$("settings-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const number = f => f.value === "" ? null : Number(f.value);
+  const changes = { weekly_value: number(form.weekly_value), plan_price: number(form.plan_price) };
+  if (form.percent.value !== "") {
+    if (!form.resets.value) return $("settings-error").textContent = "Enter the reset time too.";
+    changes.reading = { percent: number(form.percent), resets_at: new Date(form.resets.value).getTime() / 1000 };
+  }
+  const problem = await save(changes);
+  if (problem) $("settings-error").textContent = problem;
+  else $("settings").close();
+});
+
+addEventListener("scroll", hideTip, { passive: true });
+let width = innerWidth;
+addEventListener("resize", () => {
+  if (data && innerWidth !== width) { width = innerWidth; draw(); }
+});
+refresh();

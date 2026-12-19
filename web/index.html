@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude usage</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div>
+    <h1>Claude usage</h1>
+    <p id="source" class="muted">Reading session logs…</p>
+  </div>
+  <div class="actions">
+    <button id="refresh" type="button">Refresh</button>
+    <button id="open-settings" type="button">Plan settings</button>
+  </div>
+</header>
+
+<main id="main" hidden>
+  <div class="filters">
+    <div class="segmented" role="group" aria-label="Period" id="units">
+      <button type="button" data-unit="week">Week</button>
+      <button type="button" data-unit="month">Month</button>
+      <button type="button" data-unit="year">Year</button>
+      <button type="button" data-unit="all">All time</button>
+    </div>
+    <div class="stepper">
+      <button type="button" id="earlier" aria-label="Earlier">‹</button>
+      <span id="period" aria-live="polite"></span>
+      <button type="button" id="later" aria-label="Later">›</button>
+    </div>
+    <label>Project <select id="project"></select></label>
+    <label>Type of work <select id="type"></select></label>
+    <button type="button" id="clear" class="link">Clear filters</button>
+  </div>
+
+  <p id="notice" class="notice" role="status" hidden></p>
+
+  <section class="tiles" id="tiles" aria-label="Summary"></section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2 id="trend-title"></h2>
+      <div class="segmented" role="group" aria-label="Measure" id="measures">
+        <button type="button" data-measure="cost">Cost</button>
+        <button type="button" data-measure="tokens">Tokens</button>
+        <button type="button" data-measure="lines">Lines of code</button>
+      </div>
+    </div>
+    <div id="legend" class="legend"></div>
+    <div id="trend" class="chart"></div>
+    <details><summary>Show as a table</summary><div id="trend-table" class="scroll"></div></details>
+  </section>
+
+  <div class="pair">
+    <section class="card">
+      <h2>Type of work</h2>
+      <div id="by-type"></div>
+    </section>
+    <section class="card">
+      <h2>Unused plan capacity, by week</h2>
+      <p id="capacity-note" class="muted"></p>
+      <div id="capacity" class="chart"></div>
+      <details><summary>Show as a table</summary><div id="capacity-table" class="scroll"></div></details>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Projects</h2>
+    <p class="muted">Select a project to see only that one. The type of work is a guess from its files and session titles. Change it if it’s wrong.</p>
+    <div id="projects" class="scroll"></div>
+  </section>
+
+  <div class="pair">
+    <section class="card">
+      <h2>Models</h2>
+      <div id="models" class="scroll"></div>
+    </section>
+    <section class="card">
+      <h2>Largest sessions</h2>
+      <div id="sessions" class="scroll"></div>
+    </section>
+  </div>
+  <footer class="muted" id="footer"></footer>
+</main>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <form id="settings-form" method="dialog">
+    <h2 id="settings-title">Plan settings</h2>
+    <p class="muted">Claude shows the weekly limit only as a percentage. Copy the figures for “Weekly, all models” from the usage page in Claude’s settings. Each new reading improves the estimate.</p>
+    <label>Weekly limit used so far (%) <input name="percent" type="number" min="0" max="100" step="1"></label>
+    <label>Resets at <input name="resets" type="datetime-local"></label>
+    <hr>
+    <label>Value of a full week in USD, if you’d rather set it yourself <input name="weekly_value" type="number" min="0" step="any" placeholder="Estimated"></label>
+    <label>What you pay per month in USD <input name="plan_price" type="number" min="0" step="any" placeholder="Optional"></label>
+    <p id="settings-error" class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="cancel-settings">Cancel</button>
+      <button type="submit" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+<div id="tip" role="status" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
