@@ -1,0 +1,379 @@
+"""Save one computer's results to a folder, and merge the folders of several computers.
+
+Each computer writes only its own folder, so two computers never change the same file.
+
+A session can be on several computers, for example after copying `.claude` to a new
+one. Claude gives every reply and every edit an id that stays the same in a copy, so
+the merge works reply by reply: each id counts once, whichever computers hold it.
+"""
+import csv
+import hashlib
+import json
+import os
+import re
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from . import report, scan
+from .classify import title_signals
+
+FORMAT = 1
+COLUMNS = {
+    "replies": "id time session project model input output cache_read write_5m write_1h searches fast us long_prompt".split(),
+    "edits": "id time session project ext kind added removed scratch signals".split(),
+    "totals": "session start end model project input output cache_read write_5m write_1h searches".split(),
+}
+TEXT = {"id", "session", "project", "model", "ext", "kind", "signals"}
+
+
+# ---------------------------------------------------------------- one computer's folder
+
+def key_of(table, row):
+    return (row[0], row[1], row[3]) if table == "totals" else row[0]
+
+
+def keep_largest(rows, table, row):
+    """A reply can be saved while still being written, so the largest version is the real one."""
+    key = key_of(table, row)
+    if key not in rows or table == "edits" or row[6] >= rows[key][6]:
+        rows[key] = row
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return default
+
+
+def load(folder):
+    """Everything one computer has saved."""
+    computer = {"name": folder.name, "updated": 0, "projects": {}, "sessions": {}, **read_json(folder / "computer.json", {})}
+    if computer.get("format", FORMAT) > FORMAT:
+        raise ValueError(f"{computer['name']} uses a newer version of this dashboard. Update this copy with git pull, then start it again.")
+    computer.update(id=folder.name, settings=read_json(folder / "settings.json", {}))
+    for table, columns in COLUMNS.items():
+        rows = computer[table] = {}
+        numbers = [c not in TEXT for c in columns]
+        for path in sorted(folder.glob(f"{table}*.csv")):
+            with open(path, encoding="utf-8", newline="") as f:
+                reader = csv.reader(f)
+                next(reader, None)
+                for row in reader:
+                    keep_largest(rows, table, tuple(int(v) if n else v for v, n in zip(row, numbers)))
+    return computer
+
+
+def write(path, text):
+    """Replace a file in one step, and only if its content changed. Returns True if it did."""
+    if path.exists() and path.read_bytes() == text.encode("utf-8"):
+        return False
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(text.encode("utf-8"))
+    os.replace(tmp, path)
+    return True
+
+
+def to_json(value):
+    return json.dumps(value, indent=1, ensure_ascii=False, sort_keys=True) + "\n"
+
+
+def short_path(path, home):
+    """Write the home folder as ~, so the same synced folder looks the same on every computer."""
+    path, home = path.replace("\\", "/"), str(home).replace("\\", "/").rstrip("/")
+    if (path + "/").lower().startswith(home.lower() + "/"):
+        return "~" + path[len(home):]
+    return path
+
+
+def repository(path):
+    """'github.com/owner/name' for a folder that is a Git repository with a remote, or ''."""
+    try:
+        config = (Path(path) / ".git" / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r'\[remote "origin"\][^\[]*?\burl\s*=\s*(\S+)', config)
+    if not m:
+        return ""
+    url = re.sub(r"^\w+://", "", m[1])
+    url = re.sub(r"^[^/@]*@", "", url)  # a user name, or a token that must not be saved
+    return re.sub(r"(\.git)?/*$", "", url.replace(":", "/", 1) if ":" in url.split("/")[0] else url).lower()
+
+
+def export(db, folder, name, local_settings, home=None, now=None):
+    """Add what the dashboard's database holds to this computer's folder. Returns True if anything changed.
+
+    Rows already in the folder stay, so the history survives if the local database is lost."""
+    home, now = home or Path.home(), int(now or time.time())
+    folder.mkdir(parents=True, exist_ok=True)
+    mine = load(folder)
+    find = report.project_finder([r for r, in db.execute("SELECT path FROM roots")])
+    keys = {}
+
+    def project(cwd):
+        if cwd not in keys:
+            full = find(cwd)
+            path = short_path(full, home)
+            keys[cwd] = key = hashlib.sha1(path.lower().encode("utf-8")).hexdigest()[:8]
+            old = mine["projects"].get(key, {"path": path, "repository": ""})
+            mine["projects"][key] = {"path": min(path, old["path"]), "repository": repository(full) or old["repository"]}
+        return keys[cwd]
+
+    queries = {
+        "replies": "SELECT id, ts, session, cwd, model, inp, out, cache_read, write_5m, write_1h, searches, fast, us, "
+                   "long_prompt FROM messages WHERE id NOT LIKE 'unlogged:%' ORDER BY cwd",
+        "edits": "SELECT id, ts, session, cwd, ext, kind, added, removed, scratch, signals FROM edits ORDER BY cwd",
+        "totals": "SELECT session, start, end, model, cwd, inp, out, cache_read, write_5m, write_1h, searches FROM totals",
+    }
+    changed = False
+    for table, query in queries.items():
+        place = COLUMNS[table].index("project")
+        for row in db.execute(query):
+            keep_largest(mine[table], table, (*row[:place], project(row[place]), *row[place + 1:]))
+        files = defaultdict(list)
+        for row in mine[table].values():
+            files["" if table == "totals" else time.strftime("-%Y-%m", time.gmtime(row[1]))].append(row)
+        for month, rows in files.items():  # one file a month keeps finished months unchanged in Git
+            lines = [COLUMNS[table], *sorted(rows, key=lambda r: (r[1], r[0], r[3]))]
+            changed |= write(folder / f"{table}{month}.csv", "".join(map(csv_line, lines)))
+
+    for session, title, rank in db.execute("SELECT id, title, title_rank FROM sessions"):
+        if rank >= mine["sessions"].get(session, ["", 0])[1]:
+            mine["sessions"][session] = [title, rank]
+    changed |= write(folder / "settings.json", to_json(import_settings(mine, local_settings, project)))
+
+    about = {"format": FORMAT, "name": name, "projects": mine["projects"], "sessions": mine["sessions"]}
+    if changed or now - mine["updated"] > 86400 or any(mine.get(k) != v for k, v in about.items()):
+        changed |= write(folder / "computer.json", to_json({**about, "updated": now}))
+    return changed
+
+
+def csv_line(row):
+    return ",".join('"' + str(v).replace('"', '""') + '"' if re.search(r'[",\r\n]', str(v)) else str(v) for v in row) + "\n"
+
+
+# ---------------------------------------------------------------- settings
+
+# Each computer saves its own changes as {"key": [value, time]}. The newest change wins.
+
+def import_settings(mine, local, project):
+    """Start from the choices made in this computer's own dashboard. Choices made here replace them."""
+    found = {f"readings/{end}": [value, value[1]] for end, value in local["readings"].items()}
+    for path, kind in local["types"].items():
+        found["types/" + identity(mine["id"], mine["projects"][project(path)])] = [kind, 1]
+    found.update({k: [local[k], 1] for k in ("weekly_value", "plan_price") if local[k] is not None})
+    return newest([found, mine["settings"]])
+
+
+def newest(sources):
+    merged = {}
+    for source in sources:
+        for key, entry in source.items():
+            if key not in merged or entry[1] >= merged[key][1]:
+                merged[key] = entry
+    return merged
+
+
+def identity(computer, project):
+    """A name for a project in the saved settings that stays the same when the matching changes."""
+    return project["repository"] or f"{computer}:{project['path'].lower()}"
+
+
+# ---------------------------------------------------------------- same project, different computers
+
+def match_projects(computers, choices):
+    """Group folders that are the same project: {(computer id, project key): group number}.
+
+    Folders match by Git repository, then by place in the home folder, then by name.
+    `choices` holds what the user combined or separated: {"match/<identity>": [group, time]}."""
+    nodes = {(c["id"], key): p for c in computers for key, p in c["projects"].items()}
+    group = {n: i for i, n in enumerate(nodes)}
+    chosen = {n: (choices.get("match/" + identity(n[0], p)) or [None])[0] for n, p in nodes.items()}
+
+    def join(key, strict):
+        buckets = defaultdict(set)
+        for n, p in nodes.items():
+            if key(n, p):
+                buckets[key(n, p)].add(n)
+        for members in buckets.values():
+            groups = {group[n] for n in members}
+            everyone = [n for n in nodes if group[n] in groups]
+            if len({chosen[n] for n in everyone} - {None}) > 1:
+                continue  # the user keeps these apart
+            if strict and len({nodes[n]["repository"] for n in everyone} - {""}) > 1:
+                continue  # different repositories that happen to look alike
+            if strict and len(groups) > 1 and max(Counter(c for c, _ in {(n[0], group[n]) for n in members}).values()) > 1:
+                continue  # one computer has two projects of this name, so the name doesn't tell them apart
+            for n in everyone:
+                group[n] = min(groups)
+
+    join(lambda n, p: chosen[n], False)
+    join(lambda n, p: p["repository"], False)
+    join(lambda n, p: p["path"].lower(), True)
+    join(lambda n, p: re.sub(r"[\W_]+", "-", p["path"].rsplit("/", 1)[-1].lower()), True)
+    return group
+
+
+def describe_groups(computers, group, size):
+    """{group: what the page shows and changes}. The path of the most used folder stands for the whole group."""
+    automatic = match_projects(computers, {})
+    members, unchanged = defaultdict(list), defaultdict(list)
+    for c in computers:
+        for key, p in c["projects"].items():
+            node = c["id"], key
+            members[group[node]].append((size[node], c, p, automatic[node]))
+            unchanged[automatic[node]].append(identity(c["id"], p))
+    taken, groups = set(), {}
+    for g, found in members.items():
+        _, computer, project, _ = max(found, key=lambda m: (m[0], m[2]["path"], m[1]["id"]))
+        path = "Home folder" if project["path"] == "~" else project["path"]
+        if path.lower() in taken:
+            path += f" ({computer['name']})"
+        taken.add(path.lower())
+        ids = [identity(c["id"], p) for _, c, p, _ in found]
+        repositories = {p["repository"] for _, _, p, _ in found}
+        otherwise = {a for *_, a in found}
+        undo = [i for a in otherwise for i in unchanged[a]]
+        if len(otherwise) > 1 or len(undo) != len(found):
+            why = "Your choice"
+        elif len(repositories) == 1 and "" not in repositories:
+            why = "Same Git repository"
+        else:
+            why = "Same folder" if len({p["path"].lower() for _, _, p, _ in found}) == 1 else "Same name"
+        groups[g] = {"path": path, "why": why, "identities": ids, "undo": undo,
+                     "members": [[c["name"], p["path"]] for _, c, p, _ in found]}
+    return groups
+
+
+# ---------------------------------------------------------------- merge
+
+def merge(computers):
+    """Put every computer's results in one database in memory, each reply and edit once.
+
+    Returns the database, the project groups and how much was on several computers."""
+    choices = newest(c["settings"] for c in computers)
+    size = Counter((c["id"], row[3]) for c in computers for row in c["replies"].values())
+    group = match_projects(computers, choices)
+    groups = describe_groups(computers, group, size)
+    in_session = [Counter(row[2] for row in c["replies"].values()) for c in computers]
+    copies = Counter(key for c in computers for key in c["replies"])
+    first_own = [min((r[1] for key, r in c["replies"].items() if copies[key] == 1), default=float("inf")) for c in computers]
+    started = {}
+    for c in computers:
+        for row in c["replies"].values():
+            started[row[2]] = min(row[1], started.get(row[2], row[1]))
+
+    def first_holder(holders, session, project):
+        """The computer a shared reply most likely belongs to. The logs don't say, so in order:
+        not one where the folder is in someone else's home; one that was already in use when the session
+        started; the one with less of the session, since a copy carries on after the original stopped."""
+        def rank(i):
+            c = computers[i]
+            foreign = bool(re.match(r"([a-z]:)?/(users|home)/", c["projects"][project(i)]["path"], re.I))
+            return (foreign, first_own[i] > started.get(session, 0), in_session[i][session], len(c["replies"]), c["id"])
+        return min(holders, key=rank)
+
+    db = scan.connect(":memory:")
+    db.executemany("INSERT INTO roots VALUES(?)", [(g["path"],) for g in groups.values()])
+
+    def place(i, key):
+        return groups[group[computers[i]["id"], key]]["path"]
+
+    shared_sessions, shared_replies, used = set(), 0, set()
+    for table, name in (("replies", "messages"), ("edits", "edits")):
+        holders = defaultdict(list)
+        for i, c in enumerate(computers):
+            for key in c[table]:
+                holders[key].append(i)
+        rows = []
+        for key, found in holders.items():
+            session = computers[found[0]][table][key][2]
+            i = found[0]
+            if len(found) > 1:
+                i = first_holder(found, session, lambda n: computers[n][table][key][3])
+                shared_sessions.add(session)
+                shared_replies += table == "replies"
+            # The figures come from the most complete copy, the place from the computer it belongs to.
+            best = max((computers[n][table][key] for n in found), key=lambda r: r[6])
+            rows.append((best[0], best[1], f"{i}\t{session}", place(i, computers[i][table][key][3]), *best[4:]))
+            used.add((i, session))
+        db.executemany(f"INSERT INTO {name} VALUES({','.join('?' * len(COLUMNS[table]))})", rows)
+    used |= add_unlogged(db, computers, first_holder, place)
+
+    titles = {}
+    for i, c in enumerate(computers):
+        for session, (title, rank) in c["sessions"].items():
+            titles[session] = max(titles.get(session, (0, 0, "")), (rank, in_session[i][session], title))
+    db.executemany("INSERT INTO sessions VALUES(?,?,0,?)", [
+        (f"{i}\t{s}", f"{i}\t{s}\t{titles[s][2] if s in titles else 'Untitled session'}",
+         title_signals(titles[s][2]) if s in titles else "") for i, s in used])
+    return db, choices, groups, {"sessions": len(shared_sessions), "replies": shared_replies}
+
+
+def add_unlogged(db, computers, first_holder, place):
+    """Like scan.add_unlogged, but a running total is compared only with the computers that hold it.
+    Otherwise work done at the same time on another computer would hide requests missing from the log."""
+    by_session = []
+    for c in computers:
+        index = defaultdict(list)
+        for row in c["replies"].values():
+            index[row[2], row[4]].append(row)
+        by_session.append(index)
+    holders, used = defaultdict(list), set()
+    for i, c in enumerate(computers):
+        for key in c["totals"]:
+            holders[key].append(i)
+    for key, found in holders.items():
+        session, start, model = key
+        total = max((computers[i]["totals"][key] for i in found), key=lambda r: r[6])
+        logged = {}
+        for i in found:
+            for row in by_session[i][session, model]:
+                if start <= row[1] <= total[2]:
+                    keep_largest(logged, "replies", row)
+        gap = [max(0, t - sum(r[n] for r in logged.values())) for n, t in enumerate(total[5:], 5)]
+        if any(gap):
+            i = first_holder(found, session, lambda n: computers[n]["totals"][key][4])
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,0)",
+                       (f"unlogged:{session}:{start}:{model}", total[2], f"{i}\t{session}",
+                        place(i, computers[i]["totals"][key][4]), model, *gap))
+            used.add((i, session))
+    return used
+
+
+def settings_for(choices, groups):
+    """The merged choices in the same form as the settings of a single computer."""
+    settings = {"types": {}, "readings": {}, "weekly_value": None, "plan_price": None}
+    for key, (value, _) in choices.items():
+        if key.startswith("readings/"):
+            settings["readings"][key[9:]] = value
+        elif key in ("weekly_value", "plan_price"):
+            settings[key] = value
+    for g in groups.values():
+        kinds = [choices["types/" + i] for i in g["identities"] if "types/" + i in choices]
+        if kinds and max(kinds, key=lambda e: e[1])[0]:
+            settings["types"][g["path"]] = max(kinds, key=lambda e: e[1])[0]
+    return settings
+
+
+def build(db, settings, computers, groups, shared):
+    """The usual report, plus the computer each row belongs to."""
+    data = report.build(db, settings)
+    sessions, titles, where = {}, [], []
+    for entry in data["sessions"]:
+        i, session, title = entry.split("\t", 2)
+        if session not in sessions:
+            sessions[session] = len(titles)
+            titles.append(title)
+        where.append((sessions[session], int(i)))
+    for rows, column in ((data["usage"], 3), (data["edits"], 2)):
+        for row in rows:
+            row[column], computer = where[row[column]]
+            row.append(computer)
+    data["sessions"] = titles
+    data["computer"] = f"{len(computers)} computer" + ("" if len(computers) == 1 else "s")
+    data["computers"] = [{"id": c["id"], "name": c["name"], "updated": c["updated"]} for c in computers]
+    data["shared"] = shared
+    data["matches"] = [{k: g[k] for k in ("path", "why", "members")} for g in groups.values()]
+    return data

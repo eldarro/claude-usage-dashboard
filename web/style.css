@@ -33,7 +33,7 @@ button:disabled { opacity: .4; cursor: default; }
 
 .filters { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin: 20px 0 16px; }
 .filters label { color: var(--ink-2); }
-.filters select { color: var(--ink); max-width: 260px; }
+.filters select { color: var(--ink); max-width: 180px; }
 .segmented { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--surface); }
 .segmented button { border: 0; border-radius: 0; }
 .segmented button + button { border-left: 1px solid var(--border); }
@@ -58,6 +58,9 @@ button:disabled { opacity: .4; cursor: default; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 8px; color: var(--ink-2); font-size: 13px; }
 .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; }
 details { margin-top: 8px; }
+.inline { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; color: var(--ink-2); }
+.inline select { color: var(--ink); max-width: 260px; }
+a { color: var(--accent); }
 summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
 
 .type-row { display: grid; grid-template-columns: 160px 1fr 150px; gap: 10px; align-items: center; width: 100%; margin-top: 6px; border: 0; background: none; text-align: left; padding: 6px; }
@@ -87,6 +90,10 @@ dialog label { display: block; margin-top: 12px; }
 dialog input { display: block; width: 100%; margin-top: 4px; }
 dialog hr { border: 0; border-top: 1px solid var(--grid); margin: 18px 0 4px; }
 dialog .actions { justify-content: flex-end; margin-top: 16px; }
+dialog ol { padding-left: 20px; margin: 12px 0 0; }
+dialog li { margin-top: 10px; }
+dialog li label { margin-top: 0; }
+#disconnect { margin-right: auto; }
 
 #tip { position: fixed; z-index: 5; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, .18); padding: 8px 12px; font-size: 13px; max-width: 280px; }
 #tip div { display: flex; gap: 8px; align-items: center; }

@@ -1,8 +1,8 @@
 # Claude usage dashboard
 
-See what Claude has done on this computer: cost at API prices, tokens, lines of code, type of work and unused plan capacity. View it by week, month, year or all time, for every project or just one.
+See what Claude has done on one or all of your computers: cost at API prices, tokens, lines of code, type of work and unused plan capacity. View it by week, month, year or all time, for every project or just one.
 
-It reads the session logs that Claude Code and the Claude desktop app already keep. Nothing leaves your computer.
+It reads the session logs that Claude Code and the Claude desktop app already keep. Nothing leaves your computer unless you choose to [combine several computers](#combine-your-computers) through a private repository of your own.
 
 ## Run it
 
@@ -14,13 +14,42 @@ You need Python 3.8 or later. There is nothing else to install.
 
 The dashboard opens at http://localhost:8377. The first start reads all your logs, which can take a little while. Later starts read only what changed. Press Ctrl+C in the window to stop it.
 
-To use it on another computer, clone this repository there and start it the same way. Each computer shows its own usage.
+To use it on another computer, clone this repository there and start it the same way. Each computer shows its own usage until you combine them.
 
 | Option | What it does |
 |---|---|
 | `--port 9000` | Use another port |
 | `--no-browser` | Don't open the browser |
 | `--logs FOLDER` | Also read session logs from this folder |
+| `--connect OWNER/NAME` | [Combine computers](#combine-your-computers) through this private GitHub repository |
+| `--name NAME` | What to call this computer, used with `--connect` |
+| `--sync` | Upload this computer's results and exit |
+
+## Combine your computers
+
+The dashboard can show the usage of all your computers together, or one at a time. Each computer saves its results to a private GitHub repository that belongs to you.
+
+1. In the dashboard, select **Combine computers**.
+2. Follow the link to create a private repository on GitHub. The form is already filled in. Leave the repository empty.
+3. Enter its name, such as `your-name/pooled-claude-usage`, and select **Connect**.
+4. On each other computer, clone and start this dashboard, then connect it to the same repository.
+
+You need [Git](https://git-scm.com) on each computer. On a computer without a screen, use `python dashboard.py --connect your-name/pooled-claude-usage`.
+
+**Your GitHub sign-in stays with Git.** The dashboard doesn't ask for a key or password, and doesn't store one. It runs Git, which uses the sign-in or SSH key you already have. For SSH, enter the address as `git@github.com:your-name/pooled-claude-usage.git`.
+
+**What is uploaded:** project folder names and paths, the address of each project's Git repository, session titles, and for each reply and edit the time, model, and token or line counts. Your messages, Claude's answers and your code are not uploaded.
+
+**The repository must be private.** The dashboard checks this before every upload and uploads nothing if the repository is public or GitHub can't be reached.
+
+A computer uploads when you open or refresh its dashboard. To keep one up to date without opening it, run `python dashboard.py --sync` on a schedule, for example with Task Scheduler or cron.
+
+### How results are combined
+
+- **A session on several computers counts once.** This happens when you copy the `.claude` folder to a new computer, for example. Claude gives every reply and edit its own id, which stays the same in a copy, so the dashboard compares them one by one. It shows a shared reply on the computer where it most likely started. That is a guess, but it never changes the totals.
+- **A project on several computers is one project.** Folders match if they have the same Git repository, the same place in your home folder, or the same name. Differences in capitals, spaces and hyphens are ignored. Below the Projects table you can see why folders were matched, separate them, or combine others.
+- **Settings are shared.** If two computers have different settings, the newest change wins.
+- **Computers never overwrite each other.** Each one writes only its own folder in the repository. Results stay there even if a computer's own history is lost.
 
 ## What the numbers mean
 
@@ -35,7 +64,7 @@ To use it on another computer, clone this repository there and start it the same
 - In **Plan settings**, enter the weekly percentage and reset time from Claude's usage page. If that implies a higher limit, the dashboard uses it.
 - If your plan changed, or you know a better figure, set the value of a full week yourself.
 
-The logs don't include Claude chat, cloud sessions or your other computers, but they all use the same weekly limit. Without a percentage reading for a week, its unused amount is probably too high.
+The logs don't include Claude chat, cloud sessions or computers you haven't connected, but they all use the same weekly limit. Without a percentage reading for a week, its unused amount is probably too high.
 
 ## Why the total may differ from other tools
 
@@ -44,7 +73,7 @@ The logs don't include Claude chat, cloud sessions or your other computers, but 
 
 ## Where your data is kept
 
-Your history and settings are in `.claude-usage-dashboard` in your home folder, not in this repository, so your project names don't end up on GitHub.
+Your history and settings are in `.claude-usage-dashboard` in your home folder, not in this repository. They are uploaded only if you combine computers, and then only to your own private repository.
 
 ## Keep a full history
 

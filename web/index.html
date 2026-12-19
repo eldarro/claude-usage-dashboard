@@ -15,6 +15,7 @@
   </div>
   <div class="actions">
     <button id="refresh" type="button">Refresh</button>
+    <button id="open-pool" type="button">Combine computers</button>
     <button id="open-settings" type="button">Plan settings</button>
   </div>
 </header>
@@ -32,6 +33,7 @@
       <span id="period" aria-live="polite"></span>
       <button type="button" id="later" aria-label="Later">›</button>
     </div>
+    <label id="computer-filter">Computer <select id="computer"></select></label>
     <label>Project <select id="project"></select></label>
     <label>Type of work <select id="type"></select></label>
     <button type="button" id="clear" class="link">Clear filters</button>
@@ -68,10 +70,27 @@
     </section>
   </div>
 
+  <section class="card" id="computers-card">
+    <h2>Computers</h2>
+    <p id="computers-note" class="muted"></p>
+    <div id="computers" class="scroll"></div>
+  </section>
+
   <section class="card">
     <h2>Projects</h2>
     <p class="muted">Select a project to see only that one. The type of work is a guess from its files and session titles. Change it if it’s wrong.</p>
     <div id="projects" class="scroll"></div>
+    <details id="matches-box">
+      <summary id="matches-title"></summary>
+      <p class="muted">Folders on different computers count as one project if they have the same Git repository, the same place in the home folder or the same name.</p>
+      <div id="matches" class="scroll"></div>
+      <form id="combine" class="inline">
+        <label>Count <select name="first" required></select></label>
+        <label>and <select name="second" required></select></label>
+        <span>as one project</span>
+        <button type="submit">Combine</button>
+      </form>
+    </details>
   </section>
 
   <div class="pair">
@@ -100,6 +119,29 @@
     <div class="actions">
       <button type="button" id="cancel-settings">Cancel</button>
       <button type="submit" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="pool" aria-labelledby="pool-title">
+  <form id="pool-form" method="dialog">
+    <h2 id="pool-title">Combine computers</h2>
+    <div id="pool-setup">
+      <p class="muted">See the usage of all your computers in one dashboard. Each computer saves its results to a private GitHub repository that belongs to you.</p>
+      <p class="muted">The results hold project folder names, session titles, and token and line counts. Your messages and code are not uploaded.</p>
+      <ol>
+        <li><a href="https://github.com/new?name=pooled-claude-usage&amp;visibility=private&amp;description=Claude+usage+on+my+computers" target="_blank" rel="noopener">Create a private repository on GitHub</a>. Skip this if you already made one for another computer.</li>
+        <li><label>Enter its name <input name="repository" placeholder="your-name/pooled-claude-usage" autocomplete="off" spellcheck="false"></label></li>
+      </ol>
+    </div>
+    <p id="pool-connected" class="muted"></p>
+    <label>Name of this computer <input name="name" maxlength="60" autocomplete="off"></label>
+    <p id="pool-keys" class="muted">You don’t need a key or password here. The dashboard uses the GitHub sign-in that Git has on this computer. If there isn’t one yet, Git may open a sign-in window.</p>
+    <p id="pool-error" class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="disconnect">Disconnect this computer</button>
+      <button type="button" id="cancel-pool">Cancel</button>
+      <button type="submit" class="primary" id="pool-submit">Connect</button>
     </div>
   </form>
 </dialog>

@@ -10,7 +10,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from usage import report, scan
+from usage import pool, report, scan
 
 WEB = Path(__file__).parent / "web"
 PAGES = {
@@ -27,14 +27,46 @@ def progress(done, total):
         print(f"\rReading session logs: {done} of {total}", end="\n" if done == total else "", flush=True)
 
 
-def current_data():
+def current_data(change=None, online=True):
+    """Apply a change if there is one, then return what the page shows."""
     with scan_lock:
         db = scan.connect()
         try:
             scan.scan(db, extra_folders, progress)
-            return report.build(db)
+            if change:
+                change(db)
+            return pool.build(db, online) if pool.connected() else report.build(db)
         finally:
             db.close()
+
+
+def upload():
+    with scan_lock:
+        if pool.connected():
+            pool.go_online()
+
+
+def change_settings(changes):
+    if not pool.connected():
+        report.save_settings(changes)
+        return current_data()
+    with scan_lock:
+        pool.save_settings(changes)
+    threading.Timer(1, upload).start()  # after the page has its answer
+    return current_data(online=False)
+
+
+def change_pool(changes):
+    """Connect to a private repository, rename this computer or disconnect it."""
+    if changes.get("disconnect"):
+        return current_data(lambda db: pool.disconnect())
+    if changes.get("repository"):
+        return current_data(lambda db: pool.connect(db, changes["repository"], changes.get("name")))
+    pool.rename_computer(changes.get("name"))
+    return current_data()
+
+
+ACTIONS = {"/api/settings": change_settings, "/api/pool": change_pool}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -67,16 +99,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.is_local() or self.headers.get("Content-Type") != "application/json":
             return self.reply(403, {"error": "Not allowed"})
-        if self.path != "/api/settings":
+        if self.path not in ACTIONS:
             return self.reply(404, {"error": "Not found"})
         try:
             changes = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1_000_000)))
             if not isinstance(changes, dict):
                 raise ValueError("Expected an object")
-            report.save_settings(changes)
+            answer = ACTIONS[self.path](changes)
         except ValueError as e:
             return self.reply(400, {"error": str(e)})
-        self.reply(200, current_data())
+        self.reply(200, answer)
 
     def log_message(self, *args):
         pass
@@ -97,9 +129,12 @@ def already_running(url):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Dashboard of Claude usage on this computer.")
+    p = argparse.ArgumentParser(description="Dashboard of Claude usage on your computers.")
     p.add_argument("--port", type=int, default=8377)
     p.add_argument("--no-browser", action="store_true", help="don't open the browser")
+    p.add_argument("--connect", metavar="OWNER/NAME", help="combine computers through this private GitHub repository")
+    p.add_argument("--name", help="what to call this computer, used with --connect")
+    p.add_argument("--sync", action="store_true", help="upload this computer's results and exit")
     p.add_argument("--logs", action="append", default=[], metavar="FOLDER",
                    help="also read session logs from this folder (can be repeated)")
     args = p.parse_args()
@@ -109,6 +144,17 @@ def main():
     if not folders:
         print("No Claude session logs found on this computer. Looked in ~/.claude/projects.\n"
               "If yours are elsewhere, add: --logs FOLDER")
+    if args.connect:
+        try:
+            current_data(lambda db: pool.connect(db, args.connect, args.name, ask="terminal"))
+        except ValueError as e:
+            sys.exit(f"{e}.")
+        print(f"Connected to {args.connect}.")
+    if args.sync:
+        if not pool.connected():
+            sys.exit("This computer isn't connected to a repository yet. Use --connect OWNER/NAME first.")
+        problem = current_data()["pool"]["problem"]
+        sys.exit(f"Not uploaded. {problem}." if problem else None)
     url = f"http://localhost:{args.port}"
     try:
         server = Server(("127.0.0.1", args.port), Handler)

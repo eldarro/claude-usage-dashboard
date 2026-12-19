@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const HOUR = 3600, DAY = 86400, WEEK = 7 * DAY;
 let data;
-const view = { unit: "all", offset: 0, project: "", type: "", measure: "cost", sort: "cost", desc: true };
+const view = { unit: "all", offset: 0, computer: "", project: "", type: "", measure: "cost", sort: "cost", desc: true };
 try { Object.assign(view, JSON.parse(localStorage.getItem("view")), { offset: 0 }); } catch { /* first visit */ }
 
 // ------------------------------------------------------------------ helpers
@@ -83,7 +83,9 @@ function bins(p) {
 const isCode = e => e.kind === "code" || e.kind === "temporary";
 const typeOf = r => data.projects[r.project].type;
 const inside = p => r => r.hour * HOUR >= p.start && r.hour * HOUR < p.end;
-const matches = r => (!view.project || data.projects[r.project].path === view.project) && (!view.type || typeOf(r) === view.type);
+const onComputer = r => !view.computer || data.computers[r.computer].id === view.computer;
+const ofProject = r => (!view.project || data.projects[r.project].path === view.project) && (!view.type || typeOf(r) === view.type);
+const matches = r => onComputer(r) && ofProject(r);
 
 /** Unused capacity in a period: each plan week's unused amount, spread evenly over that week. */
 function unusedIn(p) {
@@ -195,7 +197,10 @@ function drawFilters(p) {
   $("project").value = view.project;
   $("type").replaceChildren(el("option", { value: "" }, "All types"), ...Object.entries(data.types).map(([k, v]) => el("option", { value: k }, v)));
   $("type").value = view.type;
-  $("clear").hidden = !view.project && !view.type;
+  $("computer-filter").hidden = data.computers.length < 2;
+  $("computer").replaceChildren(el("option", { value: "" }, "All computers"), ...data.computers.map(c => el("option", { value: c.id }, c.name)));
+  $("computer").value = view.computer;
+  $("clear").hidden = !view.computer && !view.project && !view.type;
 }
 
 function drawTiles(p, usage, edits) {
@@ -212,14 +217,14 @@ function drawTiles(p, usage, edits) {
     el("div", { class: "muted" }, label), el("div", { class: "value" }, value), notes.filter(Boolean).map(n => el("small", {}, n)));
   $("tiles").replaceChildren(
     tile("Cost at API prices", money(sum(usage, r => r.usd)), compare(data.usage, rows => money(sum(rows, r => r.usd))),
-      price && !view.project && !view.type && `Your plan cost about ${money(price * months)} over this time`),
+      price && !view.computer && !view.project && !view.type && `Your plan cost about ${money(price * months)} over this time`),
     tile("Tokens", compact(sum(usage, r => r.tokens)), `${compact(sum(usage, r => r.output))} written by Claude`,
       compare(data.usage, rows => compact(sum(rows, r => r.tokens)))),
     tile("Lines of code written", whole(code(edits)), `${whole(lines("temporary"))} of them in temporary scripts`,
       `${whole(lines("docs"))} more in documents`, compare(data.edits, rows => whole(code(rows)))),
     tile("Sessions", sessions(usage), `on ${plural(days, "active day")}`, compare(data.usage, sessions)),
     tile("Unused plan capacity", cap ? "~" + money(unused) : "–", cap && `about ${compact(unused * cap.tokens_per_usd)} tokens at your usual mix`,
-      "Estimate, all projects"));
+      data.computers.length > 1 ? "Estimate, all projects and computers" : "Estimate, all projects"));
 }
 
 const MEASURES = {
@@ -262,22 +267,64 @@ function drawTypes(usage, edits) {
 function drawCapacity(p) {
   const cap = data.capacity;
   if (!cap) return $("capacity").replaceChildren(el("p", { class: "empty" }, "No usage yet."));
-  const value = money(cap.weekly_value);
+  const value = money(cap.weekly_value), here = data.pool ? "your computers" : "this computer";
   $("capacity-note").textContent = {
-    peak: `A full week is taken as ${value}, your busiest week on this computer. The real limit may be higher.`,
+    peak: `A full week is taken as ${value}, your busiest week on ${here}. The real limit may be higher.`,
     reading: `A full week is worth about ${value}, based on a usage reading you entered.`,
     yours: `A full week is set to ${value} in Plan settings.`,
-  }[cap.basis] + " Claude chat and other computers aren’t in these logs, so less may really have been left.";
+  }[cap.basis] + (data.pool ? " Claude chat, cloud sessions and computers you haven’t connected" : " Claude chat and other computers")
+    + " aren’t included, so less may really have been left.";
   const last = cap.weeks.findLastIndex(w => w.start < p.end);
   const shown = cap.weeks.slice(Math.max(0, last - 25), last + 1);
   columnChart($("capacity"), shown.map(w => ({
     label: day(w.start, { month: "short", day: "numeric" }), full: `Week from ${day(w.start)}`,
     parts: [{ value: w.usd, color: "var(--software)" }], faded: w.end <= p.start,
-    tip: [[money(w.usd), "used on this computer", "var(--software)"], ["~" + money(w.unused), "unused"],
+    tip: [[money(w.usd), `used on ${here}`, "var(--software)"], ["~" + money(w.unused), "unused"],
       ...(w.percent != null ? [[w.percent + "%", "of the limit used, as Claude reported"]] : [])],
   })), { axis: axisMoney, height: 200, name: "Plan use by week", line: { value: cap.weekly_value, label: `Full week: ${value}` } });
   $("capacity-table").replaceChildren(table([["Week from"], ["Used here", 1], ["Unused", 1], ["Claude’s reading", 1]],
     [...shown].reverse().map(w => [day(w.start), money(w.usd), "~" + money(w.unused), w.percent == null ? "–" : w.percent + "%"])));
+}
+
+function drawComputers(p) {
+  $("computers-card").hidden = !data.pool;
+  if (!data.pool) return;
+  const keep = r => ofProject(r) && inside(p)(r);
+  const usage = data.usage.filter(keep), edits = data.edits.filter(e => keep(e) && isCode(e)), { sessions, replies } = data.shared;
+  $("computers-note").textContent = data.computers.length < 2
+    ? `Only this computer so far. On each other computer, start the dashboard, select “Combine computers” and enter ${data.pool.repository}.`
+    : "Select a computer to see only that one." + (sessions ? ` ${plural(sessions, "session")} ${sessions === 1 ? "was" : "were"} found on more than one computer. ` +
+      `Replies in both places (${whole(replies)}) are counted once, on the computer where they seem to have started.` : "");
+  $("computers").replaceChildren(table(
+    [["Computer"], ["Cost", 1], ["Tokens", 1], ["Lines of code", 1], ["Sessions", 1], ["Last used", 1], ["Last upload", 1]],
+    data.computers.map((c, i) => {
+      const mine = usage.filter(r => r.computer === i), last = Math.max(0, ...groupSum(mine, r => r.hour, () => 1).keys());
+      return [el("td", { class: "title" },
+        el("button", { type: "button", class: "link", "aria-pressed": view.computer === c.id, onclick: () => change({ computer: view.computer === c.id ? "" : c.id }) }, c.name),
+        c.id === data.pool.this ? el("small", {}, "This computer") : null),
+      money(sum(mine, r => r.usd)), compact(sum(mine, r => r.tokens)), whole(sum(edits.filter(e => e.computer === i), e => e.added)),
+      whole(new Set(mine.map(r => r.session)).size), last ? day(last * HOUR) : "–", day(c.updated)];
+    })));
+}
+
+function drawMatches() {
+  const shown = data.pool ? data.matches.filter(m => m.members.length > 1 || m.why === "Your choice") : [];
+  $("matches-box").hidden = !data.pool || data.projects.length < 2;
+  if (!data.pool) return;
+  const joined = shown.filter(m => m.members.length > 1).length, name = path => path.split("/").pop();
+  $("matches-title").textContent = joined ? `${plural(joined, "project")} combined from several folders` : "Combine projects";
+  const places = m => [...new Set(m.members.map(x => x[1]))].map(path =>
+    el("div", {}, path, el("small", {}, m.members.filter(x => x[1] === path).map(x => x[0]).join(", "))));
+  $("matches").replaceChildren(...(shown.length ? [table([["Project"], ["Folders"], ["Why"], [""]], shown.map(m => [
+    el("td", { class: "title" }, name(m.path)), el("td", { class: "title" }, places(m)), m.why,
+    el("td", {}, m.why === "Same Git repository" ? null : el("button", {
+      type: "button", onclick: () => save({ match: { [m.why === "Your choice" ? "reset" : "separate"]: [m.path] } }),
+    }, m.why === "Your choice" ? "Undo" : "Separate"))]))] : []));
+  const paths = [...data.matches].sort((a, b) => name(a.path).localeCompare(name(b.path)));
+  for (const field of ["first", "second"]) {
+    $("combine").elements[field].replaceChildren(el("option", { value: "" }, "Choose a project"), ...paths.map(m =>
+      el("option", { value: m.path }, paths.some(n => n !== m && name(n.path) === name(m.path)) ? m.path : name(m.path))));
+  }
 }
 
 function drawProjects(usage, edits) {
@@ -340,6 +387,7 @@ function drawSessions(usage, edits) {
 
 function draw() {
   if (view.project && !data.projects.some(p => p.path === view.project)) view.project = "";
+  if (view.computer && !data.computers.some(c => c.id === view.computer)) view.computer = "";
   hideTip();
   const p = period(), keep = r => matches(r) && inside(p)(r);
   const usage = data.usage.filter(keep), edits = data.edits.filter(keep);
@@ -348,14 +396,19 @@ function draw() {
   drawTrend(p, usage, edits);
   drawTypes(usage, edits);
   drawCapacity(p);
+  drawComputers(p);
   drawProjects(usage, edits);
+  drawMatches();
   drawModels(usage);
   drawSessions(usage, edits);
-  const unpriced = Object.keys(data.unpriced);
-  $("notice").hidden = data.usage.length > 0 && !unpriced.length;
-  $("notice").textContent = data.usage.length
-    ? `No price is listed for ${unpriced.join(", ")}, so the totals leave out that cost. Add the price to usage/pricing.json.`
-    : "No Claude sessions found on this computer yet.";
+  const unpriced = Object.keys(data.unpriced), problem = data.pool && data.pool.problem;
+  const notices = [
+    problem && `Not in step with your other computers. ${problem}.`,
+    unpriced.length && `No price is listed for ${unpriced.join(", ")}, so the totals leave out that cost. Add the price to usage/pricing.json.`,
+    !data.usage.length && "No Claude sessions found yet."].filter(Boolean);
+  $("notice").hidden = !notices.length;
+  $("notice").textContent = notices.join(" ");
+  $("open-pool").textContent = data.pool ? "Computers" : "Combine computers";
   $("source").textContent = `${data.computer}, updated ${new Date(data.generated * 1000).toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" })}`;
   $("footer").textContent = `Costs use Anthropic’s API prices as of ${data.prices_checked}. On a subscription you don’t pay these amounts.`;
 }
@@ -363,9 +416,10 @@ function draw() {
 // ------------------------------------------------------------------ loading and saving
 
 function unpack(raw) {
-  raw.usage = raw.usage.map(([hour, project, model, session, input, output, read, write, usd]) =>
-    ({ hour, project, model, session, input, output, read, write, usd, tokens: input + output + read + write }));
-  raw.edits = raw.edits.map(([hour, project, session, kind, added, removed]) => ({ hour, project, session, kind, added, removed }));
+  raw.usage = raw.usage.map(([hour, project, model, session, input, output, read, write, usd, , computer = 0]) =>
+    ({ hour, project, model, session, input, output, read, write, usd, computer, tokens: input + output + read + write }));
+  raw.edits = raw.edits.map(([hour, project, session, kind, added, removed, computer = 0]) => ({ hour, project, session, kind, added, removed, computer }));
+  raw.computers = raw.computers || [{ id: "", name: raw.computer }];
   raw.first = raw.usage.reduce((t, r) => Math.min(t, r.hour * HOUR), raw.generated);
   return raw;
 }
@@ -376,7 +430,8 @@ function change(next) {
   draw();
 }
 
-async function load(url, options) {
+async function load(url, changes) {
+  const options = changes && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) };
   const response = await fetch(url, options), body = await response.json();
   if (!response.ok) throw new Error(body.error);
   data = unpack(body);
@@ -386,7 +441,7 @@ async function load(url, options) {
 
 async function save(changes) {
   try {
-    await load("api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes) });
+    await load("api/settings", changes);
     return null;
   } catch (e) {
     $("notice").hidden = false;
@@ -407,9 +462,15 @@ $("units").addEventListener("click", e => e.target.dataset.unit && change({ unit
 $("measures").addEventListener("click", e => e.target.dataset.measure && change({ measure: e.target.dataset.measure }));
 $("earlier").addEventListener("click", () => change({ offset: view.offset - 1 }));
 $("later").addEventListener("click", () => change({ offset: view.offset + 1 }));
+$("computer").addEventListener("change", e => change({ computer: e.target.value }));
 $("project").addEventListener("change", e => change({ project: e.target.value }));
 $("type").addEventListener("change", e => change({ type: e.target.value }));
-$("clear").addEventListener("click", () => change({ project: "", type: "" }));
+$("clear").addEventListener("click", () => change({ computer: "", project: "", type: "" }));
+$("combine").addEventListener("submit", e => {
+  e.preventDefault();
+  const { first, second } = e.target.elements;
+  if (first.value !== second.value) save({ match: { combine: [first.value, second.value] } });
+});
 $("refresh").addEventListener("click", refresh);
 
 const form = $("settings-form").elements;
@@ -437,6 +498,44 @@ $("settings-form").addEventListener("submit", async e => {
   const problem = await save(changes);
   if (problem) $("settings-error").textContent = problem;
   else $("settings").close();
+});
+
+const poolForm = $("pool-form").elements;
+$("open-pool").addEventListener("click", () => {
+  const pool = data.pool;
+  $("pool-title").textContent = pool ? "Computers" : "Combine computers";
+  $("pool-setup").hidden = $("pool-keys").hidden = !!pool;
+  $("pool-connected").hidden = $("disconnect").hidden = !pool;
+  $("pool-submit").textContent = pool ? "Save" : "Connect";
+  if (pool) $("pool-connected").replaceChildren("This computer uploads its results to ",
+    el("a", { href: `https://github.com/${pool.repository}`, target: "_blank", rel: "noopener" }, pool.repository),
+    ". To add another computer, start the dashboard there and connect it to the same repository.");
+  poolForm.repository.value = "";
+  poolForm.name.value = pool ? data.computers.find(c => c.id === pool.this).name : data.computer;
+  $("pool-error").textContent = "";
+  $("pool").showModal();
+});
+async function changePool(changes) {
+  const label = $("pool-submit").textContent;
+  $("pool-submit").disabled = $("disconnect").disabled = true;
+  if (changes.repository) $("pool-submit").textContent = "Connecting…";
+  $("pool-error").textContent = "";
+  try {
+    await load("api/pool", changes);
+    $("pool").close();
+  } catch (e) {
+    $("pool-error").textContent = e.message + ".";
+  }
+  $("pool-submit").disabled = $("disconnect").disabled = false;
+  $("pool-submit").textContent = label;
+}
+$("cancel-pool").addEventListener("click", () => $("pool").close());
+$("disconnect").addEventListener("click", () => changePool({ disconnect: true }));
+$("pool-form").addEventListener("submit", e => {
+  e.preventDefault();
+  if (data.pool) return changePool({ name: poolForm.name.value });
+  if (!poolForm.repository.value.trim()) return $("pool-error").textContent = "Enter the name of the repository.";
+  changePool({ repository: poolForm.repository.value, name: poolForm.name.value });
 });
 
 addEventListener("scroll", hideTip, { passive: true });

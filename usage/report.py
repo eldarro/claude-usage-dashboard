@@ -38,9 +38,9 @@ def _number(name, value, top=None):
     return value
 
 
-def save_settings(changes):
-    """Check and store changed settings. Raises ValueError on a bad value."""
-    current = load_settings()
+def apply_changes(current, changes):
+    """Return the settings with the changes made. Raises ValueError on a bad value."""
+    current = dict(current)
     for key, value in changes.items():
         if key == "types":
             if not isinstance(value, dict) or any(v not in TYPES for v in value.values() if v is not None):
@@ -59,10 +59,14 @@ def save_settings(changes):
             current[key] = None if value is None else _number("Amount", value)
         else:
             raise ValueError(f"Unknown setting: {key}")
+    return current
+
+
+def save_settings(changes):
+    current = apply_changes(load_settings(), changes)
     tmp = data_dir() / "settings.json.tmp"
     tmp.write_text(json.dumps(current, indent=2), encoding="utf-8")
     os.replace(tmp, data_dir() / "settings.json")
-    return current
 
 
 def project_finder(roots):
@@ -93,8 +97,8 @@ def project_finder(roots):
     return find
 
 
-def build(db):
-    settings = load_settings()
+def build(db, settings=None):
+    settings = settings or load_settings()
     find = project_finder([r for r, in db.execute("SELECT path FROM roots")])
     projects, sessions, models = {}, {}, {}
     spelled = {}  # Windows paths can differ only in case
@@ -151,7 +155,7 @@ def build(db):
     now = int(time.time())
     everything = [(k[0] * 3600, v[4], sum(v[:4])) for k, v in rows.items()]
     return {
-        "computer": platform.node(),
+        "computer": platform.node().split(".")[0],
         "generated": now,
         "prices_checked": CHECKED,
         "types": TYPES,
