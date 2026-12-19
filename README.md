@@ -46,7 +46,30 @@ The logs don't include Claude chat, cloud sessions or your other computers, but 
 
 Your history and settings are in `.claude-usage-dashboard` in your home folder, not in this repository, so your project names don't end up on GitHub.
 
-Claude Code deletes terminal sessions after 30 days by default. The dashboard keeps the numbers it has already read, so open it at least once a month to keep a full history.
+## Keep a full history
+
+By default, Claude Code deletes terminal and VS Code sessions after 30 days. Sessions from the desktop app are kept. The dashboard keeps the numbers it has already read, even after a session is deleted.
+
+On a new computer, run the dashboard once **before** you open Claude. The cleanup runs after a Claude session starts, so older sessions may still be there to count.
+
+Then do one of these:
+
+- Open the dashboard at least once a month.
+- Tell Claude Code to keep sessions for longer, such as 365 days. Add this line inside the outer braces of `.claude/settings.json` in your home folder:
+
+  ```json
+  "cleanupPeriodDays": 365,
+  ```
+
+  If the file doesn't exist, create it with this content:
+
+  ```json
+  {
+    "cleanupPeriodDays": 365
+  }
+  ```
+
+  The setting applies only to that computer. Longer history takes more disk space, and sessions that are already deleted don't come back.
 
 ## Tests
 
